@@ -125,6 +125,32 @@ fn active_cluster_device(cluster: &Value) -> Option<(&str, &Value)> {
         .filter(|device| device.is_object())?;
     Some((id, device))
 }
+
+/// Both timestamps belong to Spotify's clock. Never compare them with the
+/// computer's wall clock, which may be wrong or change during playback.
+fn connect_position(cluster: &Value, elapsed: std::time::Duration) -> Result<(u64, u64, bool)> {
+    let state = &cluster["player_state"];
+    let playing = state["is_playing"].as_bool().unwrap_or(false)
+        && !state["is_paused"].as_bool().unwrap_or(false);
+    let server_time = number(&cluster["server_timestamp_ms"]);
+    let position_time = number(&state["timestamp"]);
+    // A paused position needs no extrapolation. For a playing device, missing
+    // timestamps must not silently bring the unsynchronised wall clock back.
+    if playing && (server_time == 0 || position_time == 0) {
+        return Err(protocol_error());
+    }
+    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    let now = server_time.saturating_add(elapsed_ms);
+    let position = number(&state["position_as_of_timestamp"])
+        .saturating_add(if playing {
+            now.saturating_sub(position_time)
+        } else {
+            0
+        })
+        .min(number(&state["duration"]));
+    Ok((position, now, playing))
+}
+
 fn items(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
 }
@@ -803,6 +829,7 @@ impl Client {
         let cluster = self
             .json(Method::GET, "/connect-state/v1/cluster", None)
             .await?;
+        let cluster_received_at = std::time::Instant::now();
         let state = &cluster["player_state"];
         let active = text(&cluster["active_device_id"]);
         // Protobuf JSON omits an empty map when no Connect devices are online.
@@ -851,19 +878,10 @@ impl Client {
             } else {
                 "off"
             };
-            let playing = state["is_playing"].as_bool().unwrap_or(false)
-                && !state["is_paused"].as_bool().unwrap_or(false);
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            let position = number(&state["position_as_of_timestamp"])
-                .saturating_add(if playing {
-                    now.saturating_sub(number(&state["timestamp"]))
-                } else {
-                    0
-                })
-                .min(number(&state["duration"]));
+            // Metadata can take time to load after the cluster arrives. Count
+            // that time with a monotonic clock before handing the UI its base.
+            let (position, now, playing) =
+                connect_position(&cluster, cluster_received_at.elapsed())?;
             return Ok(
                 json!({"device":devices.get(active).map(|v|device(active,v)),"repeat_state":repeat,"shuffle_state":options["shuffling_context"].as_bool().unwrap_or(false),"context":{"uri":state["context_uri"],"type":text(&state["context_uri"]).split(':').nth(1).unwrap_or_default()},"timestamp":now,"progress_ms":position,"is_playing":playing,"currently_playing_type":current["type"],"item":current}),
             );
@@ -1134,6 +1152,90 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_position_uses_only_spotify_time_and_monotonic_elapsed() {
+        // The same position must be shown regardless of the date or offset
+        // of the computer's wall clock, which is deliberately not an input.
+        for timestamp in [1_000_000_u64, 1_800_000_000_000] {
+            let cluster = json!({
+                "server_timestamp_ms": (timestamp + 10_000).to_string(),
+                "player_state": {
+                    "timestamp": timestamp.to_string(),
+                    "position_as_of_timestamp": "60000",
+                    "duration": "180000", "is_playing": true
+                }
+            });
+            assert_eq!(
+                connect_position(&cluster, std::time::Duration::from_millis(1_250)).unwrap(),
+                (71_250, timestamp + 11_250, true)
+            );
+        }
+    }
+
+    #[test]
+    fn connect_position_does_not_advance_paused_playback() {
+        for (is_playing, is_paused) in [(true, true), (false, false)] {
+            let cluster = json!({
+                "server_timestamp_ms": 1_010_000,
+                "player_state": {
+                    "timestamp": 1_000_000, "position_as_of_timestamp": 60_000,
+                    "duration": 180_000, "is_playing": is_playing, "is_paused": is_paused
+                }
+            });
+            assert_eq!(
+                connect_position(&cluster, std::time::Duration::from_secs(5)).unwrap(),
+                (60_000, 1_015_000, false)
+            );
+        }
+    }
+
+    #[test]
+    fn connect_position_bounds_elapsed_time_and_duration() {
+        let mut cluster = json!({
+            "server_timestamp_ms": 1_000_000,
+            "player_state": {
+                "timestamp": 1_005_000, "position_as_of_timestamp": 60_000,
+                "duration": 180_000, "is_playing": true
+            }
+        });
+        assert_eq!(
+            connect_position(&cluster, std::time::Duration::ZERO)
+                .unwrap()
+                .0,
+            60_000
+        );
+        cluster["server_timestamp_ms"] = json!(u64::MAX);
+        assert_eq!(
+            connect_position(&cluster, std::time::Duration::MAX).unwrap(),
+            (180_000, u64::MAX, true)
+        );
+    }
+
+    #[test]
+    fn connect_position_requires_valid_timestamps_only_while_playing() {
+        let valid = json!({
+            "server_timestamp_ms": 1_010_000,
+            "player_state": {
+                "timestamp": 1_000_000, "position_as_of_timestamp": 60_000,
+                "duration": 180_000, "is_playing": true
+            }
+        });
+        for pointer in ["/server_timestamp_ms", "/player_state/timestamp"] {
+            for missing in [Value::Null, json!(0), json!("invalid"), json!(-1)] {
+                let mut cluster = valid.clone();
+                *cluster.pointer_mut(pointer).unwrap() = missing;
+                assert!(connect_position(&cluster, std::time::Duration::ZERO).is_err());
+                cluster["player_state"]["is_paused"] = json!(true);
+                assert_eq!(
+                    connect_position(&cluster, std::time::Duration::ZERO)
+                        .unwrap()
+                        .0,
+                    60_000
+                );
+            }
+        }
+    }
 
     #[test]
     fn native_radio_keeps_the_seed_first_and_deduplicates_all_pages() {

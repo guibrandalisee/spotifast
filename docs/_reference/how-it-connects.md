@@ -28,6 +28,14 @@ Tokens and authorization responses are never logged or saved in plain files.
 Queries fail explicitly if Spotify changes an operation rather than switching
 to another application or quota.
 
+Remote playback progress and timed lyrics use Spotify's Connect server timestamp,
+then a monotonic clock between updates. An incorrect computer date or time does
+not shift them. Time spent loading song metadata is included in the position.
+This reuses the existing Connect reads, without contacting a separate time service
+or changing the computer clock. A playing response without usable server or
+position timestamps fails explicitly and leaves the previous snapshot in place
+until a later poll succeeds, subject to the normal playback freshness limit.
+
 Queue metadata reads use ordered batches of at most three requests under the
 existing global limit. Repeated songs share one metadata read per snapshot,
 while their repeated positions remain in the shown queue. An error stops

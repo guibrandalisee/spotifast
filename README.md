@@ -58,6 +58,8 @@ Resuming downloaded audio from the player bar keeps the saved playlist and
 position, so Next can continue that playlist after reopening the app.
 When no Spotify Connect devices are online, the device menu shows an empty
 list instead of a response error, including during offline playback.
+Remote playback progress and timed lyrics use Spotify's clock, so an incorrect
+computer clock does not shift the displayed position.
 
 Library sidebar rows are reused between repaints. Renames, permissions, folders,
 pins, search, ordering and language changes rebuild the prepared rows immediately.
