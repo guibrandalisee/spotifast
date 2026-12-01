@@ -183,8 +183,56 @@ pub fn catalog(dirs: &AppDirs, account: &str) -> HashMap<String, Status> {
     entries
 }
 
+/// Size in bytes of the downloaded file for `uri`, searching the given
+/// downloaded playlists. Reads manifests from disk: call off the UI thread.
+pub fn downloaded_size(
+    dirs: &AppDirs,
+    account: &str,
+    playlist_ids: &[String],
+    uri: &str,
+) -> Option<u64> {
+    playlist_ids.iter().find_map(|id| {
+        let manifest = Manifest::read(dirs, account, id).ok()?;
+        let dir = directory(dirs, account, id).ok()?;
+        let entry = manifest
+            .tracks
+            .iter()
+            .find(|entry| entry.track.uri == uri)?;
+        std::fs::metadata(dir.join(&entry.file))
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == entry.size)
+            .then_some(entry.size)
+    })
+}
+
 fn key_id(playlist: &str, file: &str) -> String {
     format!("{playlist}:{file}")
+}
+
+/// Saves an audio key, retrying briefly when the credential store is busy
+/// or reports a transient failure, so one hiccup does not stop a download.
+async fn save_key_with_retry(
+    lease: &Lease,
+    account: &str,
+    key_name: &str,
+    key: [u8; 16],
+) -> Result<(), crate::credentials::Error> {
+    let mut attempt = 0;
+    loop {
+        match lease
+            .save_audio_key(account.to_owned(), key_name.to_owned(), key)
+            .await
+        {
+            Err(
+                crate::credentials::Error::Unavailable
+                | crate::credentials::Error::Timeout
+                | crate::credentials::Error::Verification,
+            ) if attempt < 3 && lease.current() => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(250 * attempt)).await;
+            }
+            result => return result,
+        }
+    }
 }
 
 fn check(lease: &Lease) -> Result<()> {
@@ -659,9 +707,7 @@ pub async fn download(
             }
         };
         // Credential-store failures are global errors, not an unavailable song.
-        lease
-            .save_audio_key(account.clone(), key_id(&playlist.id, &entry.file), key)
-            .await?;
+        save_key_with_retry(&lease, &account, &key_id(&playlist.id, &entry.file), key).await?;
         unique.insert(entry.track.uri.clone(), entry.clone());
         manifest.tracks.push(entry);
         checkpoint(
@@ -1850,6 +1896,31 @@ mod tests {
         drop(sender);
         assert!(receive_control(&receiver, false).is_none());
     }
+    #[tokio::test]
+    async fn a_briefly_busy_credential_store_does_not_stop_a_download() {
+        let (dirs, _, _, _) = fixture();
+        let store = crate::credentials::Store::flaky(dirs.clone(), 2);
+        let lease = store.lease(crate::credentials::Slot::Playback);
+        save_key_with_retry(&lease, "alice", "mix:file", [7; 16])
+            .await
+            .unwrap();
+        assert_eq!(
+            lease
+                .load_audio_key("alice".into(), "mix:file".into())
+                .await
+                .unwrap(),
+            [7; 16]
+        );
+        let broken = crate::credentials::Store::flaky(dirs.clone(), 10);
+        let lease = broken.lease(crate::credentials::Slot::Playback);
+        assert_eq!(
+            save_key_with_retry(&lease, "alice", "mix:file", [7; 16]).await,
+            Err(crate::credentials::Error::Unavailable),
+            "a store that stays unavailable still fails the download"
+        );
+        std::fs::remove_dir_all(dirs.state.parent().unwrap()).unwrap();
+    }
+
     #[tokio::test]
     async fn empty_original_files_resolve_an_available_alternative() {
         let (dirs, _, _, _) = fixture();

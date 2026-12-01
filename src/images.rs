@@ -10,13 +10,24 @@ use sha1::{Digest, Sha1};
 
 use crate::http::Http;
 
-/// Maximum artwork bytes held in memory.
-///
-/// Time-based eviction does not work here: after creating a texture, egui no
-/// longer requests its source bytes. Visible images were therefore evicted and
-/// reloaded every two and a half minutes (#129).
-///
-/// Size-based eviction keeps visible images stable.
+/// Artwork requested by the current UI pass, including images still loading.
+pub fn mark_visible(ctx: &egui::Context, uri: &str) {
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<HashSet<String>>(egui::Id::new("visible-artwork"))
+            .insert(uri.to_owned());
+    });
+}
+
+pub fn begin_frame(ctx: &egui::Context, loader: &ArtLoader) {
+    ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::new("artwork-loader"), loader.clone());
+        data.get_temp_mut_or_default::<HashSet<String>>(egui::Id::new("visible-artwork"))
+            .clear();
+    });
+}
+
+/// Fallback budget between UI passes. Completed UI passes release all unused
+/// artwork immediately; visible images must never be evicted (#129).
 const HELD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ART_BYTES: usize = 8 * 1024 * 1024;
 
@@ -55,6 +66,45 @@ pub struct ArtLoader {
 }
 
 impl ArtLoader {
+    /// Keep only artwork used in this pass. Disk files remain reusable.
+    pub fn finish_frame(&self, ctx: &egui::Context) {
+        let visible = ctx.data(|data| {
+            data.get_temp::<HashSet<String>>(egui::Id::new("visible-artwork"))
+                .unwrap_or_default()
+        });
+        let mut unused: HashSet<String> = self
+            .inner
+            .entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            // Let in-flight reads finish instead of starting duplicate requests.
+            .filter(|(uri, entry)| !visible.contains(*uri) && !matches!(entry, Entry::Pending))
+            .map(|(uri, _)| uri.clone())
+            .collect();
+        ctx.data_mut(|data| {
+            let previous = data.get_temp_mut_or_default::<HashSet<String>>(egui::Id::new(
+                "previous-visible-artwork",
+            ));
+            unused.extend(previous.difference(&visible).cloned());
+            previous.clone_from(&visible);
+        });
+        for uri in unused {
+            if matches!(
+                self.inner
+                    .entries
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&uri),
+                Some(Entry::Pending)
+            ) {
+                continue;
+            }
+            ctx.forget_image(&uri);
+            self.forget(&uri);
+        }
+    }
+
     pub fn new(http: impl Into<Http>, runtime: tokio::runtime::Handle, cache_dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&cache_dir);
         Self {
@@ -99,11 +149,18 @@ impl ArtLoader {
 
     /// Evicts failed entries and the oldest artwork above the memory limit.
     pub fn evict(&self, ctx: &egui::Context) {
+        let visible = ctx.data(|data| {
+            data.get_temp::<HashSet<String>>(egui::Id::new("visible-artwork"))
+                .unwrap_or_default()
+        });
         let letting_go: Vec<String> = {
             let entries = self.inner.entries.lock().unwrap_or_else(|p| p.into_inner());
             let mut failed: Vec<String> = Vec::new();
             let mut held: Vec<(String, Instant, usize)> = Vec::new();
             for (url, entry) in entries.iter() {
+                if visible.contains(url) && !matches!(entry, Entry::Failed(_)) {
+                    continue;
+                }
                 match entry {
                     // Forget failures so a later request can retry.
                     Entry::Failed(_) => failed.push(url.clone()),
@@ -446,6 +503,7 @@ const HELD_COVERS: usize = 64;
 
 #[derive(Default)]
 pub struct LyricsBackdrop {
+    used: bool,
     uri: Option<String>,
     requested: bool,
     retry_at: Option<Instant>,
@@ -457,6 +515,16 @@ pub struct LyricsBackdrop {
 const BACKDROP_RETRY: Duration = Duration::from_secs(3);
 
 impl LyricsBackdrop {
+    pub fn begin_frame(&mut self) {
+        self.used = false;
+    }
+
+    pub fn finish_frame(&mut self) {
+        if !self.used {
+            *self = Self::default();
+        }
+    }
+
     /// The blurred backdrop for `uri`.
     ///
     /// The artwork is fetched here, from the disk cache or the network,
@@ -471,8 +539,10 @@ impl LyricsBackdrop {
         loader: &ArtLoader,
         uri: Option<&str>,
     ) -> Option<&egui::TextureHandle> {
+        self.used = true;
         if self.uri.as_deref() != uri {
             *self = Self {
+                used: true,
                 uri: uri.map(str::to_owned),
                 texture: self.texture.take().filter(|_| uri.is_some()),
                 ..Default::default()
@@ -530,8 +600,8 @@ fn terminal_art_error(error: &LoadError) -> bool {
 ///
 /// A library row's small thumbnail is already on screen when its page opens,
 /// so enlarging it blurred stands in for the cover until the full artwork
-/// arrives. Blurring happens off the UI thread and the result is kept, so a
-/// cover that is opened, left, and opened again shows softened art at once.
+/// arrives. Blurring happens off the UI thread; unused results are released
+/// at the end of the UI pass.
 struct SoftenedCover {
     texture: egui::TextureHandle,
     last_used: Instant,
@@ -540,6 +610,7 @@ struct SoftenedCover {
 type SoftenedResult = (String, Option<egui::ColorImage>);
 
 pub struct SoftenedCovers {
+    used: HashSet<String>,
     textures: HashMap<String, SoftenedCover>,
     pending: HashSet<String>,
     failed: HashSet<String>,
@@ -551,6 +622,7 @@ impl Default for SoftenedCovers {
     fn default() -> Self {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         Self {
+            used: HashSet::new(),
             textures: HashMap::new(),
             pending: HashSet::new(),
             failed: HashSet::new(),
@@ -561,6 +633,13 @@ impl Default for SoftenedCovers {
 }
 
 impl SoftenedCovers {
+    pub fn finish_frame(&mut self, ctx: &egui::Context) {
+        self.receive_ready(ctx);
+        self.textures.retain(|uri, _| self.used.contains(uri));
+        self.failed.retain(|uri| self.used.contains(uri));
+        self.used.clear();
+    }
+
     fn receive_ready(&mut self, ctx: &egui::Context) {
         while let Ok((ready_uri, image)) = self.ready_rx.try_recv() {
             self.pending.remove(&ready_uri);
@@ -597,6 +676,8 @@ impl SoftenedCovers {
         loader: &ArtLoader,
         uri: &str,
     ) -> Option<egui::TextureHandle> {
+        mark_visible(ctx, uri);
+        self.used.insert(uri.to_owned());
         self.receive_ready(ctx);
         if let Some(cover) = self.textures.get_mut(uri) {
             cover.last_used = Instant::now();
@@ -662,11 +743,50 @@ fn blurred_background(bytes: &[u8], sigma: f32) -> Option<egui::ColorImage> {
 }
 
 fn blurred_image(image: image::DynamicImage, sigma: f32) -> egui::ColorImage {
-    let image = image.thumbnail(256, 256).blur(sigma).to_rgba8();
-    egui::ColorImage::from_rgba_unmultiplied(
-        [image.width() as usize, image.height() as usize],
-        image.as_raw(),
-    )
+    // Blur in floating point and dither on the way back to eight bits. A
+    // blurred dark cover is a slow ramp across few levels; rounding it
+    // straight to bytes leaves flat plateaus that, stretched over a window,
+    // read as bands.
+    let image = image.thumbnail(256, 256).into_rgba32f();
+    let blurred = image::imageops::blur(&image, sigma);
+    let width = blurred.width() as usize;
+    let pixels = dither_to_bytes(blurred.as_raw(), width);
+    egui::ColorImage::from_rgba_unmultiplied([width, blurred.height() as usize], &pixels)
+}
+
+/// 8×8 Bayer threshold matrix, for ordered dithering.
+const BAYER_8: [[u8; 8]; 8] = [
+    [0, 32, 8, 40, 2, 34, 10, 42],
+    [48, 16, 56, 24, 50, 18, 58, 26],
+    [12, 44, 4, 36, 14, 46, 6, 38],
+    [60, 28, 52, 20, 62, 30, 54, 22],
+    [3, 35, 11, 43, 1, 33, 9, 41],
+    [51, 19, 59, 27, 49, 17, 57, 25],
+    [15, 47, 7, 39, 13, 45, 5, 37],
+    [63, 31, 55, 23, 61, 29, 53, 21],
+];
+
+/// RGBA floats in 0..=1 to bytes, with the colour channels ordered-dithered
+/// by up to half a step either way so a slow ramp keeps its average level
+/// instead of snapping to plateaus. Alpha is rounded plainly.
+fn dither_to_bytes(rgba: &[f32], width: usize) -> Vec<u8> {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .flat_map(|(index, pixel)| {
+            let (x, y) = (index % width.max(1), index / width.max(1));
+            let offset = (BAYER_8[y % 8][x % 8] as f32 + 0.5) / 64.0 - 0.5;
+            let channel =
+                |value: f32, offset: f32| (value * 255.0 + offset).round().clamp(0.0, 255.0) as u8;
+            [
+                channel(pixel[0], offset),
+                channel(pixel[1], offset),
+                channel(pixel[2], offset),
+                channel(pixel[3], 0.0),
+            ]
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -974,6 +1094,163 @@ mod tests {
     }
 
     #[test]
+    fn only_visible_artwork_survives_and_old_covers_reload_from_disk() {
+        let runtime = artwork_test_runtime();
+        let dir =
+            std::env::temp_dir().join(format!("spotifast-visible-art-{}", std::process::id()));
+        let loader = artwork_test_loader(&runtime, dir.clone());
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        ctx.add_bytes_loader(Arc::new(loader.clone()));
+        let first = "https://unused.invalid/first";
+        let second = "https://unused.invalid/second";
+        cached_png(&loader, first, [200, 40, 40]);
+        cached_png(&loader, second, [40, 40, 200]);
+        runtime.block_on(async {
+            for uri in [first, second, first] {
+                begin_frame(&ctx, &loader);
+                mark_visible(&ctx, uri);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !matches!(
+                        ctx.try_load_texture(uri, Default::default(), Default::default()),
+                        Ok(egui::load::TexturePoll::Ready { .. })
+                    ) {
+                        loader.finish_frame(&ctx);
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("cached artwork reloads without a network request");
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    crate::ui::widgets::cover(
+                        ui,
+                        &crate::theme::Palette::dark(),
+                        Some(uri),
+                        64.0,
+                        0.0,
+                        crate::theme::Icon::Music,
+                    );
+                });
+                // No renderer uploads these textures here.
+                output.textures_delta.clear();
+                assert!(matches!(
+                    loader.inner.entries.lock().unwrap().get(uri),
+                    Some(Entry::Ready { bytes: None, .. })
+                ));
+                loader.finish_frame(&ctx);
+                // No active image may be evicted on a subsequent pass.
+                begin_frame(&ctx, &loader);
+                mark_visible(&ctx, uri);
+                loader.finish_frame(&ctx);
+                assert_eq!(loader.inner.entries.lock().unwrap().len(), 1);
+                assert!(loader.is_ready(uri));
+                assert_eq!(
+                    ctx.loaders()
+                        .image
+                        .lock()
+                        .iter()
+                        .map(|loader| loader.byte_size())
+                        .sum::<usize>(),
+                    64 * 64 * 4
+                );
+            }
+        });
+        begin_frame(&ctx, &loader);
+        loader.finish_frame(&ctx);
+        assert!(loader.inner.entries.lock().unwrap().is_empty());
+        assert_eq!(
+            ctx.loaders()
+                .texture
+                .lock()
+                .iter()
+                .map(|loader| loader.byte_size())
+                .sum::<usize>(),
+            0
+        );
+        assert_eq!(
+            ctx.loaders()
+                .image
+                .lock()
+                .iter()
+                .map(|loader| loader.byte_size())
+                .sum::<usize>(),
+            0
+        );
+        assert!(loader.cached_file(first).is_some());
+        assert!(loader.cached_file(second).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn offscreen_pending_artwork_finishes_once_then_is_released() {
+        let runtime = artwork_test_runtime();
+        let dir =
+            std::env::temp_dir().join(format!("spotifast-pending-art-{}", std::process::id()));
+        let loader = artwork_test_loader(&runtime, dir.clone());
+        let ctx = egui::Context::default();
+        let uri = "https://unused.invalid/pending";
+        loader
+            .inner
+            .entries
+            .lock()
+            .unwrap()
+            .insert(uri.into(), Entry::Pending);
+        begin_frame(&ctx, &loader);
+        mark_visible(&ctx, uri);
+        loader.finish_frame(&ctx);
+        begin_frame(&ctx, &loader);
+        loader.finish_frame(&ctx);
+        assert!(matches!(
+            loader.inner.entries.lock().unwrap().get(uri),
+            Some(Entry::Pending)
+        ));
+        loader.inner.entries.lock().unwrap().insert(
+            uri.into(),
+            Entry::Ready {
+                bytes: Some(Arc::from([1_u8, 2, 3])),
+                retained: 3,
+                last_used: Instant::now(),
+            },
+        );
+        loader.finish_frame(&ctx);
+        assert!(loader.inner.entries.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn offscreen_softened_results_and_lyrics_backdrops_are_released() {
+        let ctx = egui::Context::default();
+        let mut covers = SoftenedCovers::default();
+        covers.pending.insert("old".into());
+        covers
+            .ready_tx
+            .send(("old".into(), Some(softened_test_image())))
+            .unwrap();
+        covers.failed.insert("failed".into());
+        // A raw sidebar thumbnail does not need its enlarged blurred copy.
+        mark_visible(&ctx, "old");
+        covers.finish_frame(&ctx);
+        assert!(covers.textures.is_empty());
+        assert!(covers.pending.is_empty());
+        assert!(covers.failed.is_empty());
+        let mut backdrop = LyricsBackdrop {
+            used: true,
+            texture: Some(ctx.load_texture(
+                "backdrop-test",
+                softened_test_image(),
+                Default::default(),
+            )),
+            ..Default::default()
+        };
+        backdrop.finish_frame();
+        assert!(backdrop.texture.is_some());
+        backdrop.begin_frame();
+        backdrop.finish_frame();
+        assert!(backdrop.texture.is_none());
+        assert!(backdrop.pending.is_none());
+    }
+
+    #[test]
     fn softened_cover_reuses_decoded_art_after_source_bytes_are_released() {
         let runtime = artwork_test_runtime();
         let dir =
@@ -1122,6 +1399,52 @@ mod tests {
             "the cover's colors remain recognizable"
         );
         assert!(blurred_background(b"broken artwork", LYRICS_BLUR).is_none());
+    }
+
+    /// A slow dark ramp, the shape of a blurred near-black cover, must not
+    /// round to flat plateaus: every byte stays within one step of the ideal
+    /// value and each 8×8 block averages to it.
+    #[test]
+    fn dithered_ramp_tracks_its_ideal_level_without_plateaus() {
+        let (width, height) = (256, 16);
+        let ideal = |x: usize| 10.0 + 3.0 * x as f32 / (width - 1) as f32;
+        let rgba: Vec<f32> = (0..width * height)
+            .flat_map(|i| {
+                let v = ideal(i % width) / 255.0;
+                [v, v, v, 1.0]
+            })
+            .collect();
+        let bytes = dither_to_bytes(&rgba, width);
+        for (i, pixel) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            let ideal = ideal(i % width);
+            assert!(
+                (pixel[0] as f32 - ideal).abs() <= 1.0,
+                "{} vs {ideal}",
+                pixel[0]
+            );
+            assert_eq!(pixel[0], pixel[2]);
+            assert_eq!(pixel[3], 255, "alpha is not dithered");
+        }
+        for block in 0..width / 8 {
+            let mut sum = 0.0;
+            for y in 0..8 {
+                for x in block * 8..block * 8 + 8 {
+                    sum += bytes[(y * width + x) * 4] as f32;
+                }
+            }
+            let ideal = (block * 8..block * 8 + 8).map(ideal).sum::<f32>() / 8.0;
+            assert!(
+                (sum / 64.0 - ideal).abs() < 0.1,
+                "block {block} averages {} instead of {ideal}",
+                sum / 64.0
+            );
+        }
+        // Rounding without dither would leave whole blocks on one level.
+        let bytes = &bytes;
+        let distinct_in_first_block: std::collections::HashSet<u8> = (0..8)
+            .flat_map(|y| (0..8).map(move |x| bytes[(y * width + x) * 4]))
+            .collect();
+        assert!(distinct_in_first_block.len() > 1);
     }
 
     /// The media controls ask for a file rather than a URL, and have to be

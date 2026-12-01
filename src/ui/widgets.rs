@@ -131,6 +131,16 @@ fn paint_cover_url(
     art: Option<&crate::images::ArtLoader>,
     shift_thumbnail: bool,
 ) -> bool {
+    crate::images::mark_visible(ui.ctx(), url);
+    let fallback = art
+        .is_none()
+        .then(|| {
+            ui.ctx().data(|data| {
+                data.get_temp::<crate::images::ArtLoader>(egui::Id::new("artwork-loader"))
+            })
+        })
+        .flatten();
+    let art = art.or(fallback.as_ref());
     if let Some(art) = art {
         art.touch(url);
     }
@@ -896,6 +906,23 @@ pub fn item_menu(
             });
         }
     }
+    // Only the user's own queued rows can leave the queue one at a time,
+    // and only while this computer plays them: a remote queue can only be
+    // appended to, and Next up plays from the context.
+    if let (Some(RowContext::Queue), Some(index)) = (context, index)
+        && app.can_remove_from_queue(index)
+        && menu_item(
+            ui,
+            &palette,
+            Some(Icon::Minus),
+            &gettext(locale, "Remove from queue"),
+        )
+    {
+        app.actions.push(Action::RemoveFromQueue {
+            index,
+            uri: uri.clone(),
+        });
+    }
     menu_separator(ui, &palette);
     match item {
         PlayableItem::Track(track) => {
@@ -950,6 +977,18 @@ pub fn item_menu(
             {
                 app.actions
                     .push(Action::Open(Page::Album(album.id.clone())));
+            }
+            if !track.is_local
+                && uri.starts_with("spotify:track:")
+                && menu_item(
+                    ui,
+                    &palette,
+                    Some(Icon::Info),
+                    &gettext(locale, "Song info"),
+                )
+            {
+                app.actions
+                    .push(Action::ShowSongInfo(Box::new(track.clone())));
             }
         }
         PlayableItem::Episode(episode) => {
@@ -1115,6 +1154,8 @@ pub struct TrackRow<'a> {
     pub show_album: bool,
     /// Artist Popular rows reserve a column for total streams.
     pub show_play_count: bool,
+    /// The release date of this song's album or single, when Spotify supplies it.
+    pub show_release_date: bool,
     pub added_at: Option<&'a str>,
     /// Who put the song here, on playlists made together.
     pub added_by: Option<&'a str>,
@@ -1173,6 +1214,7 @@ struct Columns {
     number: f32,
     cover: f32,
     album: f32,
+    release_date: f32,
     play_count: f32,
     added_by: f32,
     added: f32,
@@ -1197,6 +1239,11 @@ fn columns(width: f32, row: &TrackRow<'_>) -> Columns {
         } else {
             0.0
         },
+        release_date: release_date_width(
+            width,
+            row.show_release_date && !row.compact,
+            row.show_album,
+        ),
         play_count: if row.show_play_count && medium && !row.compact {
             (width * 0.22).clamp(160.0, 260.0)
         } else {
@@ -1215,6 +1262,48 @@ fn columns(width: f32, row: &TrackRow<'_>) -> Columns {
         heart: if row.compact { 0.0 } else { 36.0 },
         duration: if row.compact { 44.0 } else { 56.0 },
         more: if row.compact { 0.0 } else { 36.0 },
+    }
+}
+
+fn release_date_width(width: f32, show: bool, show_album: bool) -> f32 {
+    // Playlist rows also have album, contributor and date-added columns.
+    let threshold = if show_album { 1200.0 } else { 760.0 };
+    if show && width > threshold {
+        132.0
+    } else {
+        0.0
+    }
+}
+
+fn track_release_date(item: &PlayableItem) -> Option<&str> {
+    match item {
+        PlayableItem::Track(track) => track
+            .album
+            .as_ref()?
+            .release_date
+            .as_deref()
+            .filter(|date| !date.is_empty()),
+        PlayableItem::Episode(_) => None,
+    }
+}
+
+fn inline_release_date(ui: &mut Ui, app: &App, row: &TrackRow<'_>, cols: &Columns) {
+    if row.show_release_date
+        && cols.release_date == 0.0
+        && let Some(date) = track_release_date(row.item)
+    {
+        theme::text(
+            ui,
+            "•",
+            theme::regular(12.0),
+            app.palette.secondary.gamma_multiply(0.6),
+        );
+        theme::text(
+            ui,
+            util::format_date(app.locale, date),
+            theme::regular(12.0),
+            app.palette.secondary,
+        );
     }
 }
 
@@ -1451,8 +1540,13 @@ fn track_row_contents(
         x += cols.cover;
     }
     let right_fixed = cols.heart + cols.duration + cols.more + 8.0;
-    let text_right =
-        rect.right() - right_fixed - cols.added - cols.added_by - cols.album - cols.play_count;
+    let text_right = rect.right()
+        - right_fixed
+        - cols.added
+        - cols.added_by
+        - cols.release_date
+        - cols.album
+        - cols.play_count;
     let title_rect = Rect::from_min_max(
         pos2(x, rect.top()),
         pos2((text_right - 12.0).max(x), rect.bottom()),
@@ -1507,6 +1601,7 @@ fn track_row_contents(
                     theme::regular(13.0),
                     subtitle_color,
                 );
+                inline_release_date(&mut child, app, &row, &cols);
                 if let Some(added) = row.added_at.filter(|a| !a.starts_with("1970-01-01"))
                     && cols.added == 0.0
                 {
@@ -1598,6 +1693,7 @@ fn track_row_contents(
                         theme::regular(12.5),
                         subtitle_color,
                     );
+                    inline_release_date(ui, app, &row, &cols);
                     if let Some(added) = row.added_at.filter(|a| !a.starts_with("1970-01-01"))
                         && cols.added == 0.0
                     {
@@ -1705,6 +1801,25 @@ fn track_row_contents(
             }
         }
         x += cols.album;
+    }
+    // Release date belongs to the album/single, not the date added to a playlist.
+    if cols.release_date > 0.0 {
+        if let Some(date) = track_release_date(row.item) {
+            let cell = Rect::from_min_size(
+                pos2(x, rect.top()),
+                vec2(cols.release_date - 12.0, row_height),
+            );
+            crate::bidi::paint_line(
+                &painter.with_clip_rect(cell.intersect(ui.clip_rect())),
+                cell.left(),
+                cell.right(),
+                cell.center().y,
+                &util::format_date(app.locale, date),
+                theme::regular(13.0),
+                palette.secondary,
+            );
+        }
+        x += cols.release_date;
     }
     // Added by.
     if cols.added_by > 0.0 {
@@ -2046,8 +2161,10 @@ pub fn table_header(
     palette: &Palette,
     locale: Locale,
     show_album: bool,
+    show_release_date: bool,
     show_added: bool,
     show_added_by: bool,
+    show_play_count: bool,
     show_cover: bool,
     sort: Option<crate::model::TableSort>,
 ) -> Option<crate::model::SortColumn> {
@@ -2191,7 +2308,31 @@ pub fn table_header(
         0.0
     };
     let right_fixed = 36.0 + 56.0 + 36.0 + 8.0;
-    let mut cx = rect.right() - right_fixed - added_width - added_by_width - album_width;
+    let release_width = release_date_width(width, show_release_date, show_album);
+    let play_count_width = if show_play_count && medium {
+        (width * 0.22).clamp(160.0, 260.0)
+    } else {
+        0.0
+    };
+    let mut cx = rect.right()
+        - right_fixed
+        - added_width
+        - added_by_width
+        - release_width
+        - album_width
+        - play_count_width;
+    if play_count_width > 0.0 {
+        crate::bidi::paint_line(
+            ui.painter(),
+            cx,
+            cx + play_count_width - 12.0,
+            rect.center().y,
+            &pgettext(locale, "column heading", "STREAMS"),
+            font.clone(),
+            color,
+        );
+        cx += play_count_width;
+    }
     if album_width > 0.0 {
         heading(
             ui,
@@ -2200,6 +2341,18 @@ pub fn table_header(
             SortColumn::Album,
         );
         cx += album_width;
+    }
+    if release_width > 0.0 {
+        crate::bidi::paint_line(
+            ui.painter(),
+            cx,
+            cx + release_width - 12.0,
+            rect.center().y,
+            &gettext(locale, "Release date"),
+            font.clone(),
+            color,
+        );
+        cx += release_width;
     }
     if added_by_width > 0.0 {
         heading(
@@ -3190,6 +3343,38 @@ mod tests {
     use crate::settings::Settings;
 
     #[test]
+    fn song_release_dates_preserve_spotify_precision_and_missing_values() {
+        for date in [Some("2024-01-05"), Some("2024-01"), Some("2024"), None] {
+            let item = PlayableItem::Track(Track {
+                album: Some(crate::api::models::Album {
+                    release_date: date.map(str::to_owned),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            assert_eq!(track_release_date(&item), date);
+        }
+        let empty = PlayableItem::Track(Track {
+            album: Some(crate::api::models::Album {
+                release_date: Some(String::new()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert_eq!(track_release_date(&empty), None);
+        assert_eq!(track_release_date(&song("spotify:track:no-album")), None);
+    }
+
+    #[test]
+    fn release_date_column_leaves_room_for_playlist_metadata() {
+        assert_eq!(release_date_width(760.0, true, false), 0.0);
+        assert_eq!(release_date_width(761.0, true, false), 132.0);
+        assert_eq!(release_date_width(1200.0, true, true), 0.0);
+        assert_eq!(release_date_width(1201.0, true, true), 132.0);
+        assert_eq!(release_date_width(1600.0, false, true), 0.0);
+    }
+
+    #[test]
     fn editing_a_proxy_endpoint_clears_its_password_but_password_entry_is_preserved() {
         for label in ["Host", "Port", "Username", "Password"] {
             let ctx = egui::Context::default();
@@ -3784,6 +3969,68 @@ mod tests {
         })
     }
 
+    /// Delete on a focused "Playing next" row asks to remove that row, by
+    /// its position and song; on a Next up row, or while another device
+    /// plays, it does nothing.
+    #[test]
+    fn delete_on_a_focused_queue_row_removes_only_playing_next_rows() {
+        for (index, remote, expected) in [(0, false, true), (1, false, false), (0, true, false)] {
+            let mut app = test_app();
+            app.backend.shutdown();
+            app.local_ready = true;
+            app.local.track = Some(crate::player::LocalTrack {
+                uri: "spotify:track:playing".into(),
+                ..Default::default()
+            });
+            app.local.playback = crate::player::Playback::Playing;
+            if remote {
+                app.local.track = None;
+                app.local.playback = crate::player::Playback::Stopped;
+                app.selected_device = Some("phone".into());
+            }
+            app.manual_queue = vec!["spotify:track:mine".into()];
+            app.queue = crate::model::Loadable::Loaded(crate::api::models::Queue {
+                currently_playing: Some(song("spotify:track:playing")),
+                queue: vec![song("spotify:track:mine"), song("spotify:track:ctx")],
+            });
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(760.0, 520.0));
+            for events in [
+                vec![],
+                vec![egui::Event::Key {
+                    key: egui::Key::Delete,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ] {
+                let pressed = !events.is_empty();
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let response = crate::ui::queue::queue_row(&mut app, ui, index, false, 0.0)
+                            .expect("the row exists");
+                        if !pressed {
+                            response.request_focus();
+                        }
+                    },
+                );
+                output.textures_delta.clear();
+            }
+            let removed = app.actions.iter().any(|action| {
+                matches!(action, Action::RemoveFromQueue { index: at, uri }
+                    if *at == index && uri == if index == 0 { "spotify:track:mine" } else { "spotify:track:ctx" })
+            });
+            assert_eq!(removed, expected, "index {index}, remote {remote}");
+        }
+    }
+
     #[test]
     fn track_row_selection_preserves_transparency_and_focus_without_an_outline() {
         for mut palette in [Palette::dark(), Palette::light()] {
@@ -3822,6 +4069,7 @@ mod tests {
                                     show_cover: false,
                                     show_album: false,
                                     show_play_count: false,
+                                    show_release_date: false,
                                     added_at: None,
                                     added_by: None,
                                     show_added_by: false,

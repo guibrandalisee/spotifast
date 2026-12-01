@@ -19,6 +19,10 @@ use sha1::{Digest, Sha1};
 const API: &str = "https://lrclib.net/api";
 /// Lyrics do not change; a cached answer is good for this long.
 const CACHE_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const RETRIES: u32 = 2;
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
+/// Stable failure code translated by each lyrics view.
+pub const SERVICE_UNAVAILABLE: &str = "lyrics-service-unavailable";
 /// A candidate this far from the playing track's length is another
 /// recording, however well the names match.
 const MAX_DRIFT_SECS: f64 = 30.0;
@@ -46,6 +50,10 @@ pub struct Lyrics {
     pub synced: bool,
     /// The database knows there are no words.
     pub instrumental: bool,
+    /// The words' language when the source names it (Spotify does, as
+    /// `"en"`), so translation can skip songs already in the reader's.
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 impl Lyrics {
@@ -94,10 +102,17 @@ pub fn from_spotify(json: &serde_json::Value) -> Option<Lyrics> {
         return None;
     }
     let synced = synced && lines.iter().all(|line| line.at_ms.is_some());
+    let language = lyrics
+        .get("language")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|language| !language.is_empty())
+        .map(str::to_string);
     Some(Lyrics {
         lines,
         synced,
         instrumental: false,
+        language,
     })
 }
 
@@ -117,16 +132,28 @@ pub async fn fetch(
     cache_dir: &Path,
     query: &Query,
 ) -> Result<Option<Lyrics>> {
+    fetch_from(http, cache_dir, query, API).await
+}
+
+async fn fetch_from(
+    http: &reqwest::Client,
+    cache_dir: &Path,
+    query: &Query,
+    api: &str,
+) -> Result<Option<Lyrics>> {
     let cache_path = cache_dir.join(format!("{}.json", cache_key(query)));
     if let Some(cached) = read_cache(&cache_path) {
         return Ok(cached);
     }
-    let found = lookup(http, query).await?;
+    let found = match lookup(http, query, api).await {
+        Ok(found) => found,
+        Err(error) => return stale_cached(&cache_path).map(Some).ok_or(error),
+    };
     write_cache(&cache_path, &found);
     Ok(found)
 }
 
-async fn lookup(http: &reqwest::Client, query: &Query) -> Result<Option<Lyrics>> {
+async fn lookup(http: &reqwest::Client, query: &Query, api: &str) -> Result<Option<Lyrics>> {
     let title = clean_title(&query.title);
     let artist = clean_artist(&query.artist);
     if title.is_empty() || artist.is_empty() {
@@ -143,13 +170,14 @@ async fn lookup(http: &reqwest::Client, query: &Query) -> Result<Option<Lyrics>>
     if query.duration_ms > 0 {
         exact.push(("duration", duration.as_str()));
     }
-    if let Some(record) = get::<Record>(http, "/get", &exact).await?
+    if let Some(record) = get::<Record>(http, api, "/get", &exact).await?
         && let Some(lyrics) = record.lyrics()
     {
         return Ok(Some(lyrics));
     }
     let candidates = get::<Vec<Record>>(
         http,
+        api,
         "/search",
         &[
             ("artist_name", artist.as_str()),
@@ -165,29 +193,97 @@ async fn lookup(http: &reqwest::Client, query: &Query) -> Result<Option<Lyrics>>
 /// "that is not a question I can answer"; neither is a fault worth showing.
 async fn get<T: DeserializeOwned>(
     http: &reqwest::Client,
+    api: &str,
     path: &str,
     params: &[(&str, &str)],
 ) -> Result<Option<T>> {
-    let response = http
-        .get(format!("{API}{path}"))
-        .query(params)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .context("cannot reach LRCLIB")?;
-    let status = response.status();
-    if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::BAD_REQUEST {
-        return Ok(None);
+    for attempt in 0..=RETRIES {
+        let response = http
+            .get(format!("{api}{path}"))
+            .query(params)
+            .header("Accept", "application/json")
+            .send()
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) if error.is_timeout() || error.is_connect() => {
+                if attempt < RETRIES {
+                    tokio::time::sleep(default_retry_wait(attempt)).await;
+                    continue;
+                }
+                log::debug!(
+                    "LRCLIB connection failed after retries: {}",
+                    error.without_url()
+                );
+                anyhow::bail!(SERVICE_UNAVAILABLE);
+            }
+            Err(error) => return Err(error).context("cannot reach LRCLIB"),
+        };
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::BAD_REQUEST {
+            return Ok(None);
+        }
+        if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let wait = retry_wait(response.headers(), attempt);
+            // Do not retry earlier than the service asks, or leave a lyrics
+            // request sleeping for an unbounded server-supplied interval.
+            if attempt < RETRIES && wait <= MAX_RETRY_WAIT {
+                drop(response);
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            log::debug!("LRCLIB unavailable: {status}");
+            anyhow::bail!(SERVICE_UNAVAILABLE);
+        }
+        if !status.is_success() {
+            anyhow::bail!("LRCLIB answered {status}");
+        }
+        return Ok(Some(
+            response
+                .json()
+                .await
+                .context("unexpected answer from LRCLIB")?,
+        ));
     }
-    if !status.is_success() {
-        anyhow::bail!("LRCLIB answered {status}");
-    }
-    Ok(Some(
-        response
-            .json()
-            .await
-            .context("unexpected answer from LRCLIB")?,
-    ))
+    unreachable!("every final attempt returns")
+}
+
+fn default_retry_wait(attempt: u32) -> Duration {
+    Duration::from_secs(2 << attempt)
+}
+
+fn retry_wait(headers: &reqwest::header::HeaderMap, attempt: u32) -> Duration {
+    let wait = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            let value = value.trim();
+            value
+                .parse::<u64>()
+                .ok()
+                .map(Duration::from_secs)
+                .or_else(|| {
+                    let deadline = http_date(value)?;
+                    let now = headers
+                        .get(reqwest::header::DATE)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(http_date)
+                        .unwrap_or_else(|| jiff::Timestamp::now().as_second());
+                    Some(Duration::from_secs(
+                        deadline.saturating_sub(now).max(0) as u64
+                    ))
+                })
+        })
+        .unwrap_or_else(|| default_retry_wait(attempt));
+    wait.max(Duration::from_secs(1))
+}
+
+fn http_date(value: &str) -> Option<i64> {
+    // HTTP dates use GMT. Parse the literal zone and supply the UTC offset.
+    let value = value.strip_suffix(" GMT")?;
+    jiff::Timestamp::strptime("%a, %d %b %Y %H:%M:%S %z", format!("{value} +0000"))
+        .ok()
+        .map(|timestamp| timestamp.as_second())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -218,6 +314,7 @@ impl Record {
         if self.instrumental {
             return Some(Lyrics {
                 instrumental: true,
+                language: None,
                 ..Lyrics::default()
             });
         }
@@ -228,6 +325,7 @@ impl Record {
                     lines,
                     synced: true,
                     instrumental: false,
+                    language: None,
                 });
             }
         }
@@ -242,6 +340,7 @@ impl Record {
                 .collect(),
             synced: false,
             instrumental: false,
+            language: None,
         })
     }
 }
@@ -589,6 +688,16 @@ fn read_cache(path: &PathBuf) -> Option<Option<Lyrics>> {
     if modified.elapsed().unwrap_or(CACHE_LIFETIME) >= CACHE_LIFETIME {
         return None;
     }
+    read_cache_contents(path)
+}
+
+/// Previously saved words remain useful during an outage. A saved absence
+/// of lyrics must never hide a failed request, and is not a fallback.
+pub fn stale_cached(path: &Path) -> Option<Lyrics> {
+    read_cache_contents(path).flatten()
+}
+
+fn read_cache_contents(path: &Path) -> Option<Option<Lyrics>> {
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str::<Cached>(&text)
         .ok()
@@ -609,6 +718,214 @@ fn write_cache(path: &Path, found: &Option<Lyrics>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestCache(PathBuf);
+
+    impl TestCache {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("spotifast-lyrics-{}", rand::random::<u128>()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn save_expired(&self, query: &Query, found: &Option<Lyrics>) -> PathBuf {
+            let path = self.0.join(format!("{}.json", cache_key(query)));
+            write_cache(&path, found);
+            let modified = std::time::SystemTime::now() - CACHE_LIFETIME - Duration::from_secs(60);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+            path
+        }
+    }
+
+    impl Drop for TestCache {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_query() -> Query {
+        Query {
+            artist: "Artist".into(),
+            title: "Song".into(),
+            album: String::new(),
+            duration_ms: 100_000,
+        }
+    }
+
+    /// All requests stay on loopback; an unexpected extra retry receives a
+    /// permanent error and is counted rather than hanging the test.
+    async fn serve(
+        replies: Vec<(&'static str, &'static str, &'static str)>,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    if socket.read(&mut byte).await.unwrap() == 0 {
+                        break;
+                    }
+                    request.push(byte[0]);
+                }
+                let index = count.fetch_add(1, Ordering::SeqCst);
+                let (status, headers, body) =
+                    replies
+                        .get(index)
+                        .copied()
+                        .unwrap_or(("403 Forbidden", "", ""));
+                socket.write_all(format!(
+                    "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ).as_bytes()).await.unwrap();
+            }
+        });
+        (api, server, calls)
+    }
+
+    const UNAVAILABLE: (&str, &str, &str) = ("503 Service Unavailable", "Retry-After: 0\r\n", "");
+    const FOUND: (&str, &str, &str) = ("200 OK", "", r#"{"plainLyrics":"saved words"}"#);
+
+    #[tokio::test]
+    async fn temporary_failures_retry_and_cache_the_recovered_words() {
+        use std::sync::atomic::Ordering;
+        let (api, server, calls) = serve(vec![
+            UNAVAILABLE,
+            ("429 Too Many Requests", "Retry-After: 0\r\n", ""),
+            FOUND,
+        ])
+        .await;
+        let cache = TestCache::new();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let query = test_query();
+        let started = std::time::Instant::now();
+        let found = fetch_from(&http, &cache.0, &query, &api)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.lines[0].text, "saved words");
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            fetch_from(&http, &cache.0, &query, &api).await.unwrap(),
+            Some(found)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_outage_uses_expired_words_without_refreshing_the_cache() {
+        use std::sync::atomic::Ordering;
+        let (api, server, calls) = serve(vec![UNAVAILABLE; 3]).await;
+        let cache = TestCache::new();
+        let query = test_query();
+        let old = record("Song", "Artist", 100.0, true).lyrics();
+        let path = cache.save_expired(&query, &old);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(read_cache(&path).is_none());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(
+            fetch_from(&http, &cache.0, &query, &api).await.unwrap(),
+            old
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            modified
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_outage_does_not_treat_expired_absence_as_a_success() {
+        let (api, server, _) = serve(vec![UNAVAILABLE; 3]).await;
+        let cache = TestCache::new();
+        let query = test_query();
+        let path = cache.save_expired(&query, &None);
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let error = fetch_from(&http, &cache.0, &query, &api).await.unwrap_err();
+        assert_eq!(error.to_string(), SERVICE_UNAVAILABLE);
+        assert!(stale_cached(&path).is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn long_cooldowns_stop_without_retrying_early_or_caching_a_failure() {
+        use std::sync::atomic::Ordering;
+        let (api, server, calls) = serve(vec![(
+            "503 Service Unavailable",
+            "Retry-After: 120\r\n",
+            "",
+        )])
+        .await;
+        let cache = TestCache::new();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let error = fetch_from(&http, &cache.0, &test_query(), &api)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), SERVICE_UNAVAILABLE);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read_dir(&cache.0).unwrap().count(), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn missing_lyrics_do_not_retry_or_resurrect_old_words() {
+        use std::sync::atomic::Ordering;
+        let (api, server, calls) =
+            serve(vec![("404 Not Found", "", ""), ("200 OK", "", "[]")]).await;
+        let cache = TestCache::new();
+        let query = test_query();
+        cache.save_expired(&query, &record("Song", "Artist", 100.0, true).lyrics());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(
+            fetch_from(&http, &cache.0, &query, &api).await.unwrap(),
+            None
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[test]
+    fn retry_intervals_handle_seconds_dates_and_invalid_headers() {
+        use reqwest::header::{DATE, HeaderMap, RETRY_AFTER};
+        let mut headers = HeaderMap::new();
+        assert_eq!(retry_wait(&headers, 0), Duration::from_secs(2));
+        assert_eq!(retry_wait(&headers, 1), Duration::from_secs(4));
+        headers.insert(RETRY_AFTER, "7".parse().unwrap());
+        assert_eq!(retry_wait(&headers, 0), Duration::from_secs(7));
+        headers.insert(DATE, "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap());
+        headers.insert(
+            RETRY_AFTER,
+            "Wed, 21 Oct 2015 07:28:12 GMT".parse().unwrap(),
+        );
+        assert_eq!(retry_wait(&headers, 0), Duration::from_secs(12));
+        headers.insert(
+            RETRY_AFTER,
+            "Wed, 21 Oct 2015 07:27:00 GMT".parse().unwrap(),
+        );
+        assert_eq!(retry_wait(&headers, 0), Duration::from_secs(1));
+        headers.insert(RETRY_AFTER, "invalid".parse().unwrap());
+        assert_eq!(retry_wait(&headers, 1), Duration::from_secs(4));
+    }
 
     #[test]
     fn a_featuring_is_cut_where_it_starts_whatever_the_case_costs() {
@@ -718,6 +1035,7 @@ mod tests {
             lines: parse_lrc("[00:05]a\n[00:10]b\n[00:15]c"),
             synced: true,
             instrumental: false,
+            language: None,
         };
         assert_eq!(lyrics.active_line(0), None);
         assert_eq!(lyrics.active_line(5_000), Some(0));
@@ -727,6 +1045,7 @@ mod tests {
             lines: vec![Line::default()],
             synced: false,
             instrumental: false,
+            language: None,
         };
         assert_eq!(plain.active_line(5_000), None);
     }

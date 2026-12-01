@@ -189,6 +189,81 @@ pub struct Artist {
     pub popularity: Option<u8>,
     #[serde(default)]
     pub external_urls: ExternalUrls,
+    /// The fields below come only from the native artist overview; artist
+    /// lists and cached Web API shapes leave them empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_listeners: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_rank: Option<u32>,
+    /// Plain-text biography, without Spotify's inline markup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biography: Option<String>,
+    /// The wide banner shown behind the artist's name.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub header_images: Vec<Image>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick: Option<ArtistPick>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub appears_on: Vec<Album>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub discovered_on: Vec<Playlist>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub featuring: Vec<Playlist>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub concerts: Vec<Concert>,
+}
+
+/// The item an artist pinned to the top of their page.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct ArtistPick {
+    #[serde(default, deserialize_with = "null_default")]
+    pub uri: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub title: String,
+    /// The pick's kind as Spotify labels it, such as "Album" or "Playlist".
+    #[serde(default, deserialize_with = "null_default")]
+    pub subtitle: String,
+    /// The artist's own note on the pick, when written.
+    #[serde(default)]
+    pub comment: Option<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub images: Vec<Image>,
+}
+
+/// An upcoming concert listed on an artist's page.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct Concert {
+    #[serde(default, deserialize_with = "null_default")]
+    pub uri: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub title: String,
+    /// ISO 8601 start time.
+    #[serde(default)]
+    pub date: Option<String>,
+    #[serde(default)]
+    pub venue: Option<String>,
+    #[serde(default)]
+    pub city: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -226,6 +301,20 @@ pub struct Album {
     pub external_urls: ExternalUrls,
     #[serde(default, deserialize_with = "null_default")]
     pub copyrights: Vec<Copyright>,
+    /// Other releases by the album's main artist, from the native album
+    /// query. Empty elsewhere. Boxed because every `Track` carries an
+    /// `Album`, and an inline `Vec` would grow every track row.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "no_albums"
+    )]
+    pub more_by_artist: Box<Vec<Album>>,
+}
+
+#[expect(clippy::borrowed_box, reason = "serde passes the field by reference")]
+fn no_albums(albums: &Box<Vec<Album>>) -> bool {
+    albums.is_empty()
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]

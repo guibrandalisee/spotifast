@@ -4,7 +4,7 @@ use crate::api::client::Result;
 use reqwest::Method;
 use serde_json::{Value, json};
 
-const QUEUE_READ_CONCURRENCY: usize = 3;
+const QUEUE_METADATA_BATCH_SIZE: usize = 100;
 
 /// Keep the resolver's order, with a song seed first and no duplicates.
 fn radio_uris(context: &Value, seed: &str) -> Result<Vec<String>> {
@@ -70,28 +70,20 @@ fn queue_metadata_uris(state: &Value) -> Vec<&str> {
         .collect()
 }
 
-// Scoped futures share the existing client and global request limiter. Small
-// ordered batches avoid unbounded fan-out and changes to queue ordering.
-async fn ordered_reads<'a, T, F, Fut>(uris: &[&'a str], read: F) -> Result<Vec<T>>
-where
-    F: Fn(&'a str) -> Fut,
-    Fut: std::future::Future<Output = Result<T>>,
-{
-    let mut values = Vec::with_capacity(uris.len());
-    for batch in uris.chunks(QUEUE_READ_CONCURRENCY) {
-        let optional = |index: usize| {
-            let read = &read;
-            async move {
-                Ok::<Option<T>, crate::api::ApiError>(match batch.get(index) {
-                    Some(uri) => Some(read(uri).await?),
-                    None => None,
-                })
-            }
-        };
-        let (first, second, third) = tokio::join!(optional(0), optional(1), optional(2));
-        values.extend([first?, second?, third?].into_iter().flatten());
-    }
-    Ok(values)
+fn queue_from_metadata(
+    state: &Value,
+    metadata: &std::collections::HashMap<String, Value>,
+) -> Value {
+    let current = metadata
+        .get(text(at(state, "/track/uri")))
+        .unwrap_or(&Value::Null);
+    // Use requested URIs as keys even when Spotify substitutes a release.
+    // Repeated positions stay repeated, independently of response order.
+    let queue: Vec<_> = items(&state["next_tracks"])
+        .iter()
+        .filter_map(|track| metadata.get(text(&track["uri"])))
+        .collect();
+    json!({"currently_playing":current,"queue":queue})
 }
 
 fn at<'a>(value: &'a Value, path: &str) -> &'a Value {
@@ -192,6 +184,178 @@ fn artist_shape(value: &Value) -> Value {
         json!({"total":at(value,"/stats/followers").as_u64().unwrap_or_default()});
     result
 }
+/// The artist page's own view of `queryArtistOverview`: the plain artist
+/// shape plus everything the page shows beyond it. Every part is optional, so
+/// a response that lacks one still yields the rest.
+fn artist_overview_shape(a: &Value) -> Value {
+    let mut result = artist_shape(a);
+    if let Some(listeners) = at(a, "/stats/monthlyListeners").as_u64() {
+        result["monthly_listeners"] = json!(listeners);
+    }
+    if let Some(rank) = at(a, "/stats/worldRank").as_u64().filter(|rank| *rank > 0) {
+        result["world_rank"] = json!(rank);
+    }
+    let biography = plain_text(text(at(a, "/profile/biography/text")));
+    if !biography.is_empty() {
+        result["biography"] = json!(biography);
+    }
+    let header = at(a, "/visuals/headerImage/sources");
+    result["header_images"] = if header.is_array() {
+        header.clone()
+    } else {
+        json!([])
+    };
+    result["genres"] = json!(
+        items(at(a, "/profile/genres/items"))
+            .iter()
+            .chain(items(at(a, "/genres/items")))
+            .filter_map(|genre| genre["name"].as_str().or_else(|| genre.as_str()))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    );
+    if let Some(pick) = artist_pick(at(a, "/profile/pinnedItem")) {
+        result["pick"] = pick;
+    }
+    result["appears_on"] = json!(
+        items(at(a, "/relatedContent/appearsOn/items"))
+            .iter()
+            .filter_map(|v| items(at(v, "/releases/items")).first())
+            .map(album_shape)
+            .collect::<Vec<_>>()
+    );
+    for (field, path) in [
+        ("discovered_on", "/relatedContent/discoveredOnV2/items"),
+        ("featuring", "/relatedContent/featuringV2/items"),
+    ] {
+        result[field] = json!(
+            items(at(a, path))
+                .iter()
+                .map(|v| convert(v, "playlist"))
+                .filter(|v| text(&v["uri"]).starts_with("spotify:playlist:"))
+                .collect::<Vec<_>>()
+        );
+    }
+    result["concerts"] = json!(
+        items(at(a, "/goods/events/concerts/items"))
+            .iter()
+            .map(|c| {
+                let city = c
+                    .pointer("/venue/location/name")
+                    .or_else(|| c.pointer("/venue/city"))
+                    .or_else(|| c.get("city"));
+                let date = c
+                    .pointer("/date/isoString")
+                    .or_else(|| c.get("date"))
+                    .filter(|date| date.is_string());
+                json!({
+                    "uri": c["uri"],
+                    "title": c["title"],
+                    "date": date,
+                    "venue": at(c, "/venue/name"),
+                    "city": city,
+                })
+            })
+            .collect::<Vec<_>>()
+    );
+    result
+}
+
+fn artist_pick(pinned: &Value) -> Option<Value> {
+    if !pinned.is_object() {
+        return None;
+    }
+    let item = ["/itemV2", "/item"]
+        .iter()
+        .map(|path| at(pinned, path))
+        .find(|item| item.is_object())
+        .map(entity)?;
+    let uri = text(&item["uri"]);
+    if uri.is_empty() {
+        return None;
+    }
+    let images = [
+        at(&item, "/coverArt/sources"),
+        at(&item, "/albumOfTrack/coverArt/sources"),
+        at(&item, "/images/items/0/sources"),
+        at(&item, "/avatarImage/sources"),
+        at(pinned, "/backgroundImage/sources"),
+    ]
+    .into_iter()
+    .find(|sources| sources.as_array().is_some_and(|s| !s.is_empty()))
+    .cloned()
+    .unwrap_or_else(|| json!([]));
+    let kind = match text(&pinned["type"]) {
+        "" => text(&item["__typename"]),
+        kind => kind,
+    };
+    let mut label = kind.to_ascii_lowercase();
+    if let Some(first) = label.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    let comment = pinned["comment"]
+        .as_str()
+        .map(plain_text)
+        .filter(|comment| !comment.is_empty());
+    Some(json!({
+        "uri": uri,
+        "title": item["name"],
+        "subtitle": label,
+        "comment": comment,
+        "images": images,
+    }))
+}
+
+/// Spotify's biography is HTML with links in it. The page shows plain text.
+fn plain_text(html: &str) -> String {
+    let mut stripped = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => stripped.push(c),
+            _ => {}
+        }
+    }
+    let mut decoded = String::with_capacity(stripped.len());
+    let mut rest = stripped.as_str();
+    while let Some(start) = rest.find('&') {
+        decoded.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let entity = rest.find(';').filter(|end| *end <= 10).and_then(|end| {
+            let c = match &rest[1..end] {
+                "amp" => '&',
+                "lt" => '<',
+                "gt" => '>',
+                "quot" => '"',
+                "apos" => '\'',
+                "nbsp" => ' ',
+                name => {
+                    let number = name.strip_prefix('#')?;
+                    let code = match number.strip_prefix(['x', 'X']) {
+                        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                        None => number.parse().ok()?,
+                    };
+                    char::from_u32(code)?
+                }
+            };
+            Some((c, end))
+        });
+        match entity {
+            Some((c, end)) => {
+                decoded.push(c);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                decoded.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    decoded.push_str(rest);
+    decoded.trim().to_string()
+}
+
 fn album_shape(value: &Value) -> Value {
     let mut result = identity(value);
     result["images"] = at(value, "/coverArt/sources").clone();
@@ -206,8 +370,43 @@ fn album_shape(value: &Value) -> Value {
                 .map(|year| json!(year.to_string()))
         })
         .unwrap_or(Value::Null);
-    result["total_tracks"] = at(value, "/tracks/totalCount").clone();
+    result["total_tracks"] = album_track_list(value)["totalCount"].clone();
     result["label"] = value["label"].clone();
+    result
+}
+/// An album's track list. Spotify's `getAlbum` now answers with `tracksV2`
+/// (rows wrapped as `{"track": ...}`); older answers and nested album
+/// shapes still use `tracks`.
+fn album_track_list(album: &Value) -> &Value {
+    match album.get("tracksV2") {
+        Some(list) if !list.is_null() => list,
+        _ => &album["tracks"],
+    }
+}
+/// Other releases by the album's artist, as the native `getAlbum` response
+/// nests them under `moreAlbumsByArtist`. Missing or reshaped data yields an
+/// empty list, never an error: the shelf is an extra.
+fn more_by_artist(album: &Value) -> Vec<Value> {
+    const LIMIT: usize = 10;
+    let current = text(&album["uri"]);
+    let mut seen = std::collections::HashSet::new();
+    let mut result = Vec::new();
+    for group in items(at(album, "/moreAlbumsByArtist/items")) {
+        let discography = at(group, "/discography");
+        for path in ["/popularReleasesAlbums/items", "/albums/items"] {
+            for row in items(at(discography, path)) {
+                let shaped = convert(row, "album");
+                let uri = text(&shaped["uri"]).to_string();
+                if uri.is_empty() || uri == current || !seen.insert(uri) {
+                    continue;
+                }
+                result.push(shaped);
+                if result.len() == LIMIT {
+                    return result;
+                }
+            }
+        }
+    }
     result
 }
 fn track_shape(value: &Value) -> Value {
@@ -310,6 +509,43 @@ fn page_rows(rows: Vec<Value>, total: u64, offset: u32, limit: u32) -> Value {
 }
 
 impl Client {
+    async fn queue_metadata(
+        &self,
+        uris: &[&str],
+    ) -> Result<std::collections::HashMap<String, Value>> {
+        let mut metadata = std::collections::HashMap::new();
+        // Share the existing native transport, request limit and bounded cache.
+        // Fetch many entities in each request instead of one getTrack per song.
+        for chunk in uris.chunks(QUEUE_METADATA_BATCH_SIZE) {
+            let parsed: Vec<_> = chunk
+                .iter()
+                .map(|uri| librespot_core::SpotifyUri::from_uri(uri).map_err(|_| protocol_error()))
+                .collect::<Result<_>>()?;
+            let (request, asked) = crate::session_reads::batch(parsed.iter());
+            if asked.is_empty() {
+                continue;
+            }
+            // The set is sorted, so changing order can reuse the same details.
+            // Only metadata is cached, never the live queue or its order.
+            let key = format!("queueMetadata:{}", json!(asked));
+            let value = self
+                .shared_reads
+                .read(&self.cache, key, || {
+                    Box::pin(async {
+                        let response = self.extended_metadata(request).await?;
+                        let metadata = crate::session_reads::answers(&asked, response)
+                            .map_err(|_| protocol_error())?;
+                        serde_json::to_value(metadata).map_err(|_| protocol_error())
+                    })
+                })
+                .await?;
+            let batch: std::collections::HashMap<String, Value> =
+                serde_json::from_value(value).map_err(|_| protocol_error())?;
+            metadata.extend(batch);
+        }
+        Ok(metadata)
+    }
+
     /// Resolve a radio through the account transport, independently of the
     /// audio engine, which can be stopped while downloaded music plays.
     pub async fn radio(&self, seed: &str) -> Result<Vec<crate::api::models::Track>> {
@@ -430,11 +666,16 @@ impl Client {
             ["albums", id] | ["albums", id, "tracks"] => {
                 let v=self.operation("getAlbum",json!({"uri":format!("spotify:album:{id}"),"locale":"","offset":offset,"limit":limit})).await?;
                 let a = &v["albumUnion"];
+                let tracks = album_track_list(a);
                 if parts.len() == 3 {
-                    Ok(page(&a["tracks"], "track", offset, limit))
+                    Ok(page(tracks, "track", offset, limit))
                 } else {
                     let mut result = album_shape(a);
-                    result["tracks"] = page(&a["tracks"], "track", offset, limit);
+                    result["tracks"] = page(tracks, "track", offset, limit);
+                    let more = more_by_artist(a);
+                    if !more.is_empty() {
+                        result["more_by_artist"] = json!(more);
+                    }
                     Ok(result)
                 }
             }
@@ -468,7 +709,7 @@ impl Client {
                     Some("related-artists") => Ok(
                         json!({"artists":items(at(a,"/relatedContent/relatedArtists/items")).iter().map(|v|convert(v,"artist")).collect::<Vec<_>>()}),
                     ),
-                    _ => Ok(artist_shape(a)),
+                    _ => Ok(artist_overview_shape(a)),
                 }
             }
             ["artists", id, "albums"] => {
@@ -848,19 +1089,15 @@ impl Client {
                 return Ok(Value::Null);
             }
             if path.ends_with("/queue") {
+                let started = std::time::Instant::now();
                 let uris = queue_metadata_uris(state);
-                let values = ordered_reads(&uris, |uri| self.playable(uri)).await?;
-                let metadata: std::collections::HashMap<_, _> =
-                    uris.into_iter().zip(values).collect();
-                let current = metadata
-                    .get(text(at(state, "/track/uri")))
-                    .unwrap_or(&Value::Null);
-                // Duplicates stay in the queue, but metadata is read once.
-                let queue: Vec<_> = items(&state["next_tracks"])
-                    .iter()
-                    .filter_map(|track| metadata.get(text(&track["uri"])))
-                    .collect();
-                return Ok(json!({"currently_playing":current,"queue":queue}));
+                let metadata = self.queue_metadata(&uris).await?;
+                log::debug!(
+                    "queue loaded: entities={} metadata_ms={}",
+                    uris.len(),
+                    started.elapsed().as_millis()
+                );
+                return Ok(queue_from_metadata(state, &metadata));
             }
             let current = if text(at(state, "/track/uri")).is_empty() {
                 Value::Null
@@ -1154,6 +1391,139 @@ mod tests {
     use super::*;
 
     #[test]
+    fn artist_overview_fills_the_page_fields() {
+        let a = json!({
+            "uri": "spotify:artist:a1",
+            "profile": {
+                "name": "Bonobo",
+                "biography": {"text": "Simon &amp; friends. <a href=\"spotify:artist:x\">Link</a> &#39;ok&#39;\nEnd"},
+                "genres": {"items": [{"name": "downtempo"}, {"name": "electronica"}]},
+                "pinnedItem": {
+                    "comment": "My new <b>album</b>",
+                    "type": "ALBUM",
+                    "itemV2": {"data": {"uri": "spotify:album:p1", "name": "Fragments", "coverArt": {"sources": [{"url": "https://i/p", "width": 300, "height": 300}]}}}
+                }
+            },
+            "stats": {"followers": 10, "monthlyListeners": 4200000, "worldRank": 321},
+            "visuals": {
+                "avatarImage": {"sources": [{"url": "https://i/a"}]},
+                "headerImage": {"sources": [{"url": "https://i/h", "width": 2660, "height": 1000}]}
+            },
+            "relatedContent": {
+                "appearsOn": {"items": [{"releases": {"items": [{"uri": "spotify:album:c1", "name": "Comp", "coverArt": {"sources": []}}]}}]},
+                "discoveredOnV2": {"items": [
+                    {"data": {"__typename": "Playlist", "uri": "spotify:playlist:d1", "name": "Chill"}},
+                    {"data": {"__typename": "NotFound"}}
+                ]},
+                "featuringV2": {"items": [{"data": {"__typename": "Playlist", "uri": "spotify:playlist:f1", "name": "This Is"}}]}
+            },
+            "goods": {"events": {"concerts": {"items": [
+                {"uri": "spotify:concert:1", "title": "Tour", "date": {"isoString": "2026-11-01T20:00:00Z"}, "venue": {"name": "Hall", "location": {"name": "Berlin"}}}
+            ]}}}
+        });
+        let shaped = artist_overview_shape(&a);
+        assert_eq!(shaped["monthly_listeners"], 4_200_000);
+        assert_eq!(shaped["world_rank"], 321);
+        assert_eq!(shaped["biography"], "Simon & friends. Link 'ok'\nEnd");
+        assert_eq!(shaped["genres"], json!(["downtempo", "electronica"]));
+        assert_eq!(shaped["header_images"][0]["url"], "https://i/h");
+        assert_eq!(shaped["pick"]["uri"], "spotify:album:p1");
+        assert_eq!(shaped["pick"]["title"], "Fragments");
+        assert_eq!(shaped["pick"]["subtitle"], "Album");
+        assert_eq!(shaped["pick"]["comment"], "My new album");
+        assert_eq!(shaped["pick"]["images"][0]["url"], "https://i/p");
+        assert_eq!(shaped["appears_on"][0]["id"], "c1");
+        assert_eq!(shaped["discovered_on"].as_array().unwrap().len(), 1);
+        assert_eq!(shaped["featuring"][0]["id"], "f1");
+        assert_eq!(shaped["concerts"][0]["venue"], "Hall");
+        assert_eq!(shaped["concerts"][0]["city"], "Berlin");
+        assert_eq!(shaped["concerts"][0]["date"], "2026-11-01T20:00:00Z");
+        let artist: crate::api::models::Artist = serde_json::from_value(shaped).unwrap();
+        assert_eq!(artist.monthly_listeners, Some(4_200_000));
+        assert_eq!(
+            artist.pick.unwrap().comment.as_deref(),
+            Some("My new album")
+        );
+        assert_eq!(artist.appears_on.len(), 1);
+        assert_eq!(artist.discovered_on.len(), 1);
+        assert_eq!(artist.concerts.len(), 1);
+    }
+
+    #[test]
+    fn artist_overview_tolerates_missing_data() {
+        let shaped =
+            artist_overview_shape(&json!({"uri": "spotify:artist:a1", "profile": {"name": "X"}}));
+        let artist: crate::api::models::Artist = serde_json::from_value(shaped).unwrap();
+        assert_eq!(artist.name, "X");
+        assert_eq!(artist.monthly_listeners, None);
+        assert_eq!(artist.world_rank, None);
+        assert_eq!(artist.biography, None);
+        assert!(artist.pick.is_none());
+        assert!(artist.genres.is_empty());
+        assert!(artist.header_images.is_empty());
+        assert!(artist.appears_on.is_empty() && artist.discovered_on.is_empty());
+        assert!(artist.featuring.is_empty() && artist.concerts.is_empty());
+        assert_eq!(plain_text("a &unknown; b & c"), "a &unknown; b & c");
+    }
+
+    #[test]
+    fn more_by_artist_reads_nested_releases_and_skips_current() {
+        let release = |id: &str| {
+            json!({"id": id, "uri": format!("spotify:album:{id}"), "name": id,
+                "date": {"year": 2020}, "type": "ALBUM",
+                "coverArt": {"sources": [{"url": "https://i/x", "width": 300, "height": 300}]}})
+        };
+        let mut releases: Vec<Value> = (0..14).map(|n| release(&format!("r{n}"))).collect();
+        releases.insert(1, release("self"));
+        releases.insert(2, release("r0"));
+        let album = json!({"uri": "spotify:album:self", "moreAlbumsByArtist": {"items": [
+            {"discography": {"popularReleasesAlbums": {"items": releases}}}
+        ]}});
+        let more = more_by_artist(&album);
+        assert_eq!(more.len(), 10);
+        assert_eq!(more[0]["uri"], "spotify:album:r0");
+        assert!(more.iter().all(|a| a["uri"] != "spotify:album:self"));
+        let unique: std::collections::HashSet<_> = more.iter().map(|a| a["uri"].clone()).collect();
+        assert_eq!(unique.len(), more.len());
+        let parsed: crate::api::models::Album =
+            serde_json::from_value(json!({"id": "a", "more_by_artist": more})).unwrap();
+        assert_eq!(parsed.more_by_artist.len(), 10);
+        assert_eq!(parsed.more_by_artist[0].year(), Some("2020"));
+    }
+
+    #[test]
+    fn more_by_artist_is_empty_when_the_response_has_none() {
+        assert!(more_by_artist(&json!({"uri": "spotify:album:a"})).is_empty());
+        assert!(more_by_artist(&json!({"moreAlbumsByArtist": {"items": [{}]}})).is_empty());
+        assert!(more_by_artist(&json!({"moreAlbumsByArtist": null})).is_empty());
+    }
+
+    #[test]
+    fn album_reads_tracks_v2_and_falls_back_to_tracks() {
+        let row = |id: &str| {
+            json!({"track": {"uri": format!("spotify:track:{id}"), "name": id,
+                "duration": {"totalMilliseconds": 1000}, "playability": {"playable": true}}})
+        };
+        let current = json!({"uri": "spotify:album:a", "name": "A",
+            "tracksV2": {"totalCount": 2, "items": [row("t1"), row("t2")]}});
+        assert_eq!(album_shape(&current)["total_tracks"], 2);
+        let tracks = page(album_track_list(&current), "track", 0, 50);
+        assert_eq!(tracks["total"], 2);
+        assert_eq!(tracks["items"][1]["uri"], "spotify:track:t2");
+        let parsed: crate::api::models::Page<crate::api::models::Track> =
+            serde_json::from_value(tracks).unwrap();
+        assert_eq!(parsed.items[0].id.as_deref(), Some("t1"));
+
+        let older =
+            json!({"uri": "spotify:album:b", "tracks": {"totalCount": 1, "items": [row("t3")]}});
+        assert_eq!(album_shape(&older)["total_tracks"], 1);
+        assert_eq!(
+            page(album_track_list(&older), "track", 0, 50)["items"][0]["uri"],
+            "spotify:track:t3"
+        );
+    }
+
+    #[test]
     fn connect_position_uses_only_spotify_time_and_monotonic_elapsed() {
         // The same position must be shown regardless of the date or offset
         // of the computer's wall clock, which is deliberately not an input.
@@ -1340,52 +1710,247 @@ mod tests {
         assert_ne!(tracks[0].uri, seed);
     }
 
-    #[tokio::test]
-    async fn queue_reads_overlap_with_a_bound_and_keep_order() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let active = AtomicUsize::new(0);
-        let peak = AtomicUsize::new(0);
-        let values = ordered_reads(&["slow", "fast", "third", "tail"], |uri| {
-            let active = &active;
-            let peak = &peak;
-            async move {
-                let count = active.fetch_add(1, Ordering::SeqCst) + 1;
-                peak.fetch_max(count, Ordering::SeqCst);
-                tokio::time::sleep(std::time::Duration::from_millis(if uri == "slow" {
-                    10
-                } else {
-                    1
-                }))
-                .await;
-                active.fetch_sub(1, Ordering::SeqCst);
-                Ok(uri)
+    fn queue_test_uris(count: u8) -> Vec<String> {
+        (1..=count)
+            .map(|index| {
+                let id = librespot_core::spotify_id::SpotifyId::from_raw(&[index; 16]).unwrap();
+                format!("spotify:track:{}", id.to_base62().unwrap())
+            })
+            .collect()
+    }
+
+    fn queue_test_metadata(uris: &[String]) -> Vec<u8> {
+        use librespot_core::SpotifyUri;
+        use librespot_protocol::entity_extension_data::EntityExtensionData;
+        use librespot_protocol::extended_metadata::{
+            BatchedExtensionResponse, EntityExtensionDataArray,
+        };
+        use librespot_protocol::extension_kind::ExtensionKind;
+        use protobuf::{EnumOrUnknown, Message as _};
+        let mut response = BatchedExtensionResponse::new();
+        // Answer backwards to catch accidentally using the response's order.
+        for uri in uris.iter().rev() {
+            let (kind, bytes) = match SpotifyUri::from_uri(uri).unwrap() {
+                SpotifyUri::Track { id } => {
+                    let mut track = librespot_protocol::metadata::Track::new();
+                    track.set_gid(id.to_raw().to_vec());
+                    track.set_name(uri.clone());
+                    track.album.mut_or_insert_default().set_gid(vec![3; 16]);
+                    (ExtensionKind::TRACK_V4, track.write_to_bytes().unwrap())
+                }
+                SpotifyUri::Episode { id } => {
+                    let mut episode = librespot_protocol::metadata::Episode::new();
+                    episode.set_gid(id.to_raw().to_vec());
+                    episode.set_name(uri.clone());
+                    (ExtensionKind::EPISODE_V4, episode.write_to_bytes().unwrap())
+                }
+                _ => panic!("only tracks and episodes have queue metadata"),
+            };
+            let mut data = EntityExtensionData {
+                entity_uri: uri.clone(),
+                ..Default::default()
+            };
+            data.header.mut_or_insert_default().status_code = 200;
+            data.extension_data.mut_or_insert_default().value = bytes;
+            response.extended_metadata.push(EntityExtensionDataArray {
+                extension_kind: EnumOrUnknown::new(kind),
+                extension_data: vec![data],
+                ..Default::default()
+            });
+        }
+        response.write_to_bytes().unwrap()
+    }
+
+    /// Only dummy credentials and a loopback HTTP server, never an account.
+    async fn queue_test_client(
+        responses: Vec<(u16, Vec<u8>)>,
+    ) -> (
+        std::sync::Arc<Client>,
+        tokio::task::JoinHandle<Vec<librespot_protocol::extended_metadata::BatchedEntityRequest>>,
+    ) {
+        use protobuf::Message as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = Client::new(
+            crate::http::Http::new(reqwest::Client::builder().no_proxy().build().unwrap()),
+            librespot_core::authentication::Credentials::with_access_token("test"),
+        );
+        {
+            let mut auth = client.authorization.lock().await;
+            auth.base_url = format!("http://{}", listener.local_addr().unwrap());
+            auth.access_token = "test".into();
+            auth.client_token = "test".into();
+            auth.expires = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        }
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, body) in responses {
+                let (mut socket, _) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    socket.read_exact(&mut byte).await.unwrap();
+                    header.push(byte[0]);
+                }
+                let header = String::from_utf8(header).unwrap();
+                assert!(header.starts_with("POST /extended-metadata/v0/extended-metadata "));
+                let length: usize = header
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                let mut request = vec![0; length];
+                socket.read_exact(&mut request).await.unwrap();
+                requests.push(
+                    librespot_protocol::extended_metadata::BatchedEntityRequest::parse_from_bytes(
+                        &request,
+                    )
+                    .unwrap(),
+                );
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                socket.write_all(&body).await.unwrap();
             }
-        })
-        .await
-        .unwrap();
-        assert_eq!(values, ["slow", "fast", "third", "tail"]);
-        assert_eq!(peak.load(Ordering::SeqCst), QUEUE_READ_CONCURRENCY);
-        assert_eq!(active.load(Ordering::SeqCst), 0);
+            requests
+        });
+        (client, server)
     }
 
     #[tokio::test]
-    async fn failed_queue_batch_stops_before_scheduling_more_requests() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let requests = AtomicUsize::new(0);
-        let result = ordered_reads(&["fail", "two", "three", "not fetched"], |uri| {
-            let requests = &requests;
-            async move {
-                requests.fetch_add(1, Ordering::SeqCst);
-                if uri == "fail" {
-                    Err(crate::api::ApiError::RateLimited)
-                } else {
-                    Ok(uri)
-                }
-            }
-        })
+    async fn queue_uses_one_metadata_request_and_reuses_it_after_reordering() {
+        let mut uris = queue_test_uris(30);
+        uris.push(uris[0].replace("spotify:track:", "spotify:episode:"));
+        let (client, server) = queue_test_client(vec![(200, queue_test_metadata(&uris))]).await;
+        let mut state = json!({"track":{"uri":uris[0]},"next_tracks":
+            uris.iter().chain(uris.iter().take(1)).map(|uri| json!({"uri":uri})).collect::<Vec<_>>()});
+        let metadata = client
+            .queue_metadata(&queue_metadata_uris(&state))
+            .await
+            .unwrap();
+        let queue: crate::api::models::Queue =
+            serde_json::from_value(queue_from_metadata(&state, &metadata)).unwrap();
+        assert_eq!(queue.currently_playing.unwrap().uri(), uris[0]);
+        assert_eq!(queue.queue.len(), 32, "manual duplicates remain repeated");
+        assert_eq!(queue.queue[30].uri(), uris[30], "episodes remain playable");
+        assert_eq!(queue.queue[31].uri(), uris[0]);
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1, "31 cold entities need one HTTP request");
+        assert_eq!(requests[0].entity_request.len(), 31);
+
+        state["next_tracks"].as_array_mut().unwrap().reverse();
+        // The server is closed: this succeeds only if the metadata is cached.
+        let cached = client
+            .queue_metadata(&queue_metadata_uris(&state))
+            .await
+            .unwrap();
+        let queue: crate::api::models::Queue =
+            serde_json::from_value(queue_from_metadata(&state, &cached)).unwrap();
+        let expected: Vec<_> = state["next_tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["uri"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            queue
+                .queue
+                .iter()
+                .map(|item| item.uri())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_batches_are_bounded_and_failed_reads_stop_and_can_retry() {
+        let uris = queue_test_uris(101);
+        let refs: Vec<_> = uris.iter().map(String::as_str).collect();
+        let (client, server) = queue_test_client(vec![
+            (500, Vec::new()),
+            (200, queue_test_metadata(&uris[..100])),
+            (200, queue_test_metadata(&uris[100..])),
+        ])
         .await;
-        assert!(matches!(result, Err(crate::api::ApiError::RateLimited)));
-        assert_eq!(requests.load(Ordering::SeqCst), QUEUE_READ_CONCURRENCY);
+        assert!(client.queue_metadata(&refs).await.is_err());
+        assert_eq!(client.queue_metadata(&refs).await.unwrap().len(), 101);
+        let requests = server.await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.entity_request.len())
+                .collect::<Vec<_>>(),
+            [100, 100, 1]
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_does_not_cache_incomplete_metadata() {
+        let uris = queue_test_uris(2);
+        let refs: Vec<_> = uris.iter().map(String::as_str).collect();
+        let (client, server) = queue_test_client(vec![
+            (200, queue_test_metadata(&uris[..1])),
+            (200, queue_test_metadata(&uris)),
+        ])
+        .await;
+        assert!(client.queue_metadata(&refs).await.is_err());
+        assert_eq!(client.queue_metadata(&refs).await.unwrap().len(), 2);
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn rate_limited_queue_does_not_request_later_batches() {
+        let uris = queue_test_uris(101);
+        let refs: Vec<_> = uris.iter().map(String::as_str).collect();
+        let (client, server) = queue_test_client(vec![(429, Vec::new())]).await;
+        assert!(matches!(
+            client.queue_metadata(&refs).await,
+            Err(crate::api::ApiError::RateLimited)
+        ));
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn queue_keeps_requested_order_and_duplicates_when_a_release_is_substituted() {
+        let state = json!({"track":{"uri":"original"},"next_tracks":[
+            {"uri":"other"}, {"uri":"original"}, {"uri":"gone"}, {"uri":"original"}
+        ]});
+        let metadata = std::collections::HashMap::from([
+            ("original".into(), json!({"uri":"replacement"})),
+            ("other".into(), json!({"uri":"other"})),
+        ]);
+        assert_eq!(
+            queue_from_metadata(&state, &metadata),
+            json!({
+                "currently_playing":{"uri":"replacement"},
+                "queue":[{"uri":"other"},{"uri":"replacement"},{"uri":"replacement"}]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_queue_does_not_fetch_metadata() {
+        let (client, server) = queue_test_client(Vec::new()).await;
+        let metadata = client.queue_metadata(&[]).await.unwrap();
+        assert_eq!(
+            queue_from_metadata(&json!({}), &metadata),
+            json!({"currently_playing":null,"queue":[]})
+        );
+        assert!(server.await.unwrap().is_empty());
     }
 
     #[test]

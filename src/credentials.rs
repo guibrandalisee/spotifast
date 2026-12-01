@@ -29,11 +29,19 @@ pub enum Slot {
     Personal,
     Playback,
     Proxy,
+    /// The DeepL API key used to translate lyrics.
+    Translation,
 }
 
 impl Slot {
     pub const SPOTIFY: [Self; 3] = [Self::Shared, Self::Personal, Self::Playback];
-    pub const ALL: [Self; 4] = [Self::Shared, Self::Personal, Self::Playback, Self::Proxy];
+    pub const ALL: [Self; 5] = [
+        Self::Shared,
+        Self::Personal,
+        Self::Playback,
+        Self::Proxy,
+        Self::Translation,
+    ];
     pub(crate) fn index(self) -> usize {
         self as usize
     }
@@ -43,6 +51,7 @@ impl Slot {
             Self::Personal => "personal-web",
             Self::Playback => "playback",
             Self::Proxy => "proxy-password",
+            Self::Translation => "deepl-api-key",
         }
     }
 }
@@ -53,6 +62,8 @@ pub enum Grant {
     Web(StoredToken),
     Playback(Credentials),
     Proxy(ProxyPassword),
+    /// A DeepL API key, as the user pasted it.
+    Translation(String),
 }
 
 /// No Debug implementation: the password is usable, and the username is private.
@@ -96,6 +107,9 @@ impl Grant {
                     && !credentials.auth_data.is_empty()
             }
             (Slot::Proxy, Self::Proxy(password)) => password.valid(),
+            (Slot::Translation, Self::Translation(key)) => {
+                !key.trim().is_empty() && key.trim() == key
+            }
             _ => false,
         }
     }
@@ -160,6 +174,26 @@ impl Error {
 fn native_error(error: keyring_core::Error) -> Error {
     // Some provider errors contain the secret or arbitrary platform data.
     // Never propagate their Debug/Display text into application diagnostics.
+    // Only the kind is logged; on Windows a platform failure is a bare
+    // error code, which says why without carrying any stored data.
+    let kind = match &error {
+        keyring_core::Error::PlatformFailure(_inner) => {
+            #[cfg(windows)]
+            log::warn!("system credential store failed: {_inner}");
+            "platform failure"
+        }
+        keyring_core::Error::NoStorageAccess(_) => "no storage access",
+        keyring_core::Error::NoEntry => "no entry",
+        keyring_core::Error::BadEncoding(_) | keyring_core::Error::BadDataFormat(..) => {
+            "bad encoding"
+        }
+        keyring_core::Error::TooLong(..) => "value too long",
+        keyring_core::Error::Invalid(..) => "invalid attribute",
+        _ => "other",
+    };
+    if !matches!(error, keyring_core::Error::NoEntry) {
+        log::warn!("system credential store refused a request: {kind}");
+    }
     match error {
         keyring_core::Error::NoStorageAccess(_) => Error::Locked,
         _ => Error::Unavailable,
@@ -220,7 +254,7 @@ type Job = Box<dyn FnOnce(&mut dyn ProtectedStore) + Send>;
 struct Inner {
     dirs: AppDirs,
     profile: String,
-    generations: [AtomicU64; 4],
+    generations: [AtomicU64; 5],
     // Held only around the tiny local marker files, never a native store call.
     markers: Mutex<()>,
     jobs: mpsc::SyncSender<Job>,
@@ -258,6 +292,11 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn in_memory(dirs: AppDirs) -> Self {
         tests::memory_store(dirs)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flaky(dirs: AppDirs, failures: usize) -> Self {
+        tests::flaky_store(dirs, failures)
     }
 
     fn with_backend(dirs: AppDirs, mut backend: Box<dyn ProtectedStore>) -> Self {
@@ -369,6 +408,10 @@ impl Store {
     }
 
     fn legacy_paths(&self, slot: Slot) -> Vec<PathBuf> {
+        if slot == Slot::Translation {
+            // The key was never stored anywhere else.
+            return Vec::new();
+        }
         if slot == Slot::Proxy {
             let path = self.inner.dirs.proxy_secret_file();
             return vec![path.clone(), path.with_extension("tmp")];
@@ -378,7 +421,9 @@ impl Store {
             Slot::Shared => dirs.shared_web_token_file(),
             Slot::Personal => dirs.personal_web_token_file(),
             Slot::Playback => dirs.credentials_dir().join("credentials.json"),
-            Slot::Proxy => unreachable!("proxy legacy paths handled above"),
+            Slot::Proxy | Slot::Translation => {
+                unreachable!("proxy and translation legacy paths handled above")
+            }
         };
         let mut paths = vec![path.clone(), path.with_extension("json.tmp")];
         if slot != Slot::Playback {
@@ -568,7 +613,10 @@ impl Lease {
                     });
                     let _ = sender.send(result);
                 }))
-                .map_err(|_| Error::Unavailable)?;
+                .map_err(|_| {
+                    log::warn!("credential store worker is busy or stopped");
+                    Error::Unavailable
+                })?;
             Ok::<_, Error>(receiver)
         })();
         Box::pin(async move {
@@ -701,6 +749,8 @@ mod tests {
         write_error: Option<Error>,
         delete_error: Option<Error>,
         discard_write: bool,
+        /// Writes that fail as unavailable before the store recovers.
+        transient_write_failures: usize,
         entered: Option<tokio::sync::oneshot::Sender<()>>,
         release: Option<mpsc::Receiver<()>>,
     }
@@ -708,6 +758,16 @@ mod tests {
         Store::with_backend(
             dirs,
             Box::new(Backend(Arc::new(Mutex::new(Fake::default())))),
+        )
+    }
+    /// A store whose first `failures` writes fail as if it were briefly busy.
+    pub(crate) fn flaky_store(dirs: AppDirs, failures: usize) -> Store {
+        Store::with_backend(
+            dirs,
+            Box::new(Backend(Arc::new(Mutex::new(Fake {
+                transient_write_failures: failures,
+                ..Fake::default()
+            })))),
         )
     }
     struct Backend(Arc<Mutex<Fake>>);
@@ -724,6 +784,10 @@ mod tests {
                 let mut fake = self.0.lock().unwrap();
                 if let Some(error) = fake.write_error {
                     return Err(error);
+                }
+                if fake.transient_write_failures > 0 {
+                    fake.transient_write_failures -= 1;
+                    return Err(Error::Unavailable);
                 }
                 (fake.entered.take(), fake.release.take())
             };
@@ -797,6 +861,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_translation_key_survives_restart_and_spotify_sign_out_but_not_its_removal() {
+        let f = Fixture::new();
+        let key = Grant::Translation("dummy-deepl-key:fx".into());
+        f.store
+            .lease(Slot::Translation)
+            .save(key.clone())
+            .await
+            .unwrap();
+        f.store.revoke_spotify().unwrap();
+        assert!(
+            f.restart()
+                .lease(Slot::Translation)
+                .load()
+                .await
+                .unwrap()
+                .grant
+                == Some(key)
+        );
+        f.store.revoke(Slot::Translation).unwrap();
+        f.store.lease(Slot::Translation).delete().await.unwrap();
+        assert!(
+            f.restart()
+                .lease(Slot::Translation)
+                .load()
+                .await
+                .unwrap()
+                .grant
+                .is_none()
+        );
+        // Padding around a pasted key is trimmed by the caller, never stored.
+        assert_eq!(
+            f.store
+                .lease(Slot::Translation)
+                .save(Grant::Translation(" dummy ".into()))
+                .await,
+            Err(Error::Invalid)
+        );
+    }
+
+    #[tokio::test]
     async fn a_recorded_credential_profile_keeps_grants_and_revocation_markers() {
         let fixture = Fixture::new();
         let grant = web(crate::auth::DEFAULT_WEB_CLIENT_ID);
@@ -849,6 +953,7 @@ mod tests {
             Grant::Web(token) => serde_json::to_vec(token).unwrap(),
             Grant::Playback(credentials) => serde_json::to_vec(credentials).unwrap(),
             Grant::Proxy(password) => password.password.as_bytes().to_vec(),
+            Grant::Translation(key) => key.as_bytes().to_vec(),
         };
         std::fs::write(path, bytes).unwrap();
     }
@@ -995,6 +1100,7 @@ mod tests {
             web("dummy-personal-client"),
             playback(),
             proxy_password(),
+            Grant::Translation("dummy-deepl-key:fx".into()),
         ];
         for (slot, grant) in Slot::ALL.into_iter().zip(grants.iter()) {
             store.lease(slot).save(grant.clone()).await.unwrap();
@@ -1022,6 +1128,7 @@ mod tests {
         }
         store.revoke_spotify().unwrap();
         store.revoke(Slot::Proxy).unwrap();
+        store.revoke(Slot::Translation).unwrap();
         for slot in Slot::ALL {
             let lease = store.lease(slot);
             lease.delete().await.unwrap();

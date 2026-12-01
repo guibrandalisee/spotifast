@@ -123,6 +123,16 @@ not consume a queue row or restore an older queue saved on this computer.
    below stay. It only shows while this computer is the player, because
    that is the only queue the app can actually clear.
 
+   In this personal fork, one song can also leave *Playing next* on its own:
+   right-click its row and choose **Remove from queue**, or focus the row
+   and press Delete. Only that occurrence leaves; another copy of the same
+   song stays queued, and *Next up* is untouched. The row disappears at
+   once and a late answer from Spotify cannot bring it back. Like Clear, it
+   is offered only while this computer (streaming or downloaded) is the
+   player: Spotify lets apps add to another device's queue but not remove
+   from it. *Next up* rows play from the playlist or album and cannot be
+   removed.
+
 8. **Changes appear immediately.** Spotifast updates the queue before Spotify
    confirms the change. For local playback, it updates its own player directly.
    Toggling shuffle rechecks the queue so the new playback order appears

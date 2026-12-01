@@ -34,6 +34,9 @@ pub struct History {
     plays: Vec<PlayHistory>,
     /// Set when the in-memory list differs from the file.
     dirty: bool,
+    /// Per-day tallies of the same plays, kept far longer than the list.
+    /// They live in a file beside the history; see [`crate::stats`].
+    stats: crate::stats::Stats,
 }
 
 impl History {
@@ -46,7 +49,20 @@ impl History {
         Self {
             plays,
             dirty: false,
+            stats: crate::stats::Stats::load(&crate::stats::Stats::path_beside(path)),
         }
+    }
+
+    /// Counts a play in the tallies only, on a local date and hour, for demo
+    /// data and tests that need days of listening without a clock.
+    #[cfg(any(test, feature = "demo"))]
+    pub fn seed_stats(&mut self, track: &Track, date: jiff::civil::Date, hour: u8) {
+        self.stats.record_on(track, date, hour);
+    }
+
+    /// The listening tallies behind the Your stats page.
+    pub fn stats(&self) -> &crate::stats::Stats {
+        &self.stats
     }
 
     pub fn plays(&self) -> &[PlayHistory] {
@@ -59,6 +75,7 @@ impl History {
 
     /// Writes the history if it changed since the last save.
     pub fn save(&mut self, path: &Path) {
+        self.stats.save(&crate::stats::Stats::path_beside(path));
         if !self.dirty {
             return;
         }
@@ -88,9 +105,11 @@ impl History {
         );
         self.plays.truncate(KEPT);
         self.dirty = true;
+        self.stats.record(&self.plays[0].track, at);
     }
 
     pub fn clear(&mut self) {
+        self.stats.clear();
         if self.plays.is_empty() {
             return;
         }
@@ -312,5 +331,35 @@ mod tests {
             format!("spotify:track:{}", KEPT + 9),
             "the newest is first"
         );
+    }
+
+    /// Local plays feed the statistics; merged Spotify plays never do.
+    #[test]
+    fn only_local_plays_reach_the_statistics() {
+        let mut history = History::default();
+        let at: jiff::Timestamp = "2026-09-01T09:00:00Z".parse().unwrap();
+        history.record(
+            Track {
+                uri: "spotify:track:a".into(),
+                duration_ms: 60_000,
+                ..Track::default()
+            },
+            at,
+        );
+        let revision = history.stats().revision();
+        let remote = vec![play("spotify:track:phone", "2026-09-01T12:00:00Z")];
+        let rows = merged(history.plays(), &remote);
+        assert_eq!(rows.len(), 2, "the list shows both");
+        assert_eq!(
+            history.stats().revision(),
+            revision,
+            "merging counts nothing"
+        );
+        let summary = history
+            .stats()
+            .summary(crate::stats::Period::All, jiff::Zoned::now().date());
+        assert_eq!(summary.plays, 1, "only the local play");
+        history.clear();
+        assert!(history.stats().is_empty(), "clearing forgets the tallies");
     }
 }

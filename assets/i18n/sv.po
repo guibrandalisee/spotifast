@@ -314,6 +314,14 @@ msgstr "Spara som spellista"
 msgid "Clear queue"
 msgstr "Rensa kön"
 
+#: src/ui/widgets.rs
+msgid "Remove from queue"
+msgstr "Ta bort från kön"
+
+#: src/ui/keys.rs
+msgid "Queue: remove the focused song from Playing next"
+msgstr "Kö: ta bort den markerade låten från Härnäst"
+
 #: src/ui/queue.rs:241
 msgid "Playing from"
 msgstr "Spelar från"
@@ -3199,3 +3207,54 @@ msgstr "Tillgänglig offline"
 #~ msgstr ""
 #~ "Radio kommer från uppspelning på den här datorn. Aktivera den i "
 #~ "Inställningar."
+
+msgid "The lyrics service is temporarily unavailable. Please try again later."
+msgstr "Låttexttjänsten är tillfälligt otillgänglig. Försök igen senare."
+
+msgid "Lyrics translation"
+msgstr "Översättning av låttexter"
+
+msgid "Translate lyrics"
+msgstr "Översätt låttexter"
+
+msgid "DeepL API key"
+msgstr "DeepL API-nyckel"
+
+msgid "Show each line in the interface language under the original. Off by default."
+msgstr "Visar varje rad på gränssnittets språk under originalet. Av som standard."
+
+msgid "A free key from deepl.com works. Only the lyrics are sent to DeepL, and the key stays in the system credential store."
+msgstr "En gratis nyckel från deepl.com fungerar. Bara låttexterna skickas till DeepL, och nyckeln stannar i systemets lagring för inloggningsuppgifter."
+
+msgid "Remove key"
+msgstr "Ta bort nyckel"
+
+msgid "The system credential store did not keep the key. It works until Spotifast closes."
+msgstr "Systemets lagring för inloggningsuppgifter behöll inte nyckeln. Den fungerar tills Spotifast stängs."
+
+msgid "Key saved."
+msgstr "Nyckeln har sparats."
+
+msgid "Save key"
+msgstr "Spara nyckel"
+
+msgid "Add a DeepL API key in Settings to translate lyrics."
+msgstr "Lägg till en DeepL API-nyckel i Inställningar för att översätta låttexter."
+
+msgid "Translating…"
+msgstr "Översätter…"
+
+msgid "DeepL did not accept the API key. Check it in Settings."
+msgstr "DeepL godtog inte API-nyckeln. Kontrollera den i Inställningar."
+
+msgid "This month's DeepL translation quota is used up."
+msgstr "Månadens översättningskvot hos DeepL är förbrukad."
+
+msgid "DeepL is unavailable right now. Turn translation off and on to try again."
+msgstr "DeepL är inte tillgängligt just nu. Stäng av och slå på översättningen för att försöka igen."
+
+msgid "Hide translation"
+msgstr "Dölj översättning"
+
+msgid "Couldn't translate the lyrics: {error}"
+msgstr "Det gick inte att översätta låttexten: {error}"

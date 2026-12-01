@@ -133,6 +133,8 @@ pub(crate) fn playlist_item_retained_bytes(item: &PlaylistItem) -> usize {
 pub enum Page {
     Home,
     TopSongs,
+    /// Listening statistics from the local play history.
+    Stats,
     Search,
     LikedSongs,
     Albums,
@@ -155,6 +157,7 @@ impl Page {
         match self {
             Page::Home => "home".into(),
             Page::TopSongs => "top-songs".into(),
+            Page::Stats => "stats".into(),
             Page::Search => "search".into(),
             Page::LikedSongs => "liked".into(),
             Page::Albums => "albums".into(),
@@ -175,6 +178,7 @@ impl Page {
         Some(match text {
             "home" => Page::Home,
             "top-songs" => Page::TopSongs,
+            "stats" => Page::Stats,
             "search" => Page::Search,
             "liked" => Page::LikedSongs,
             "albums" => Page::Albums,
@@ -968,6 +972,12 @@ pub enum Dialog {
     PremiumNeeded,
     /// Introduce personal Spotify apps to eligible listeners once.
     PersonalAppIntro,
+    /// Details of one song. `offline_size` is filled by a worker that reads
+    /// the downloaded file's size once, so the UI thread never touches disk.
+    SongInfo {
+        track: Box<Track>,
+        offline_size: Option<Arc<std::sync::OnceLock<Option<u64>>>>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1060,6 +1070,15 @@ pub enum Action {
         from: usize,
         to: usize,
     },
+    /// Remove one row from the manually queued "Playing next" section.
+    /// `index` is the row's position in the shown queue and `uri` the song
+    /// it showed, so a duplicate song loses only the clicked occurrence.
+    /// Only applied while the local player is the active target; see
+    /// [`crate::app::App::can_remove_from_queue`].
+    RemoveFromQueue {
+        index: usize,
+        uri: String,
+    },
     /// Insert dragged songs into "Playing next" at a position, instead of
     /// always appending like `QueueMany`. Falls back to appending when the
     /// local player is not the active target.
@@ -1099,6 +1118,8 @@ pub enum Action {
         to: u32,
     },
     ShowDialog(Dialog),
+    /// Opens the Song info dialog for a song shown in a list or the player.
+    ShowSongInfo(Box<Track>),
     CloseDialog,
     CreatePlaylist {
         name: String,
@@ -1166,11 +1187,19 @@ pub enum Action {
     ToggleSidebar,
     ToggleQueuePanel,
     ToggleLyricsPanel,
+    /// The Now playing view, which shares the right column with the lyrics.
+    ToggleNowPlayingPanel,
     SetLyricsFullscreen(bool),
     LyricsLineShown(Option<usize>),
     FollowLyrics,
     PauseLyricsFollow,
     RetryLyrics,
+    /// Show or hide the lyrics translation under each line.
+    ToggleLyricsTranslation,
+    /// Keep the DeepL API key typed in Settings.
+    SaveTranslationKey,
+    /// Forget the saved DeepL API key.
+    ForgetTranslationKey,
     ToggleDevicesPopup,
     /// Ask GitHub for the latest release and report the result to the user.
     CheckForUpdates,
@@ -1218,6 +1247,9 @@ pub enum Action {
     SetWinampTaskbar(bool),
     /// Windows: draw Spotifast's own title bar instead of the standard one.
     SetCustomTitlebar(bool),
+    /// Windows: open `spotify:` links in this copy of Spotifast, or give
+    /// them back.
+    SetOpenSpotifyLinks(bool),
     OpenSkinsFolder,
     /// Pick a different skin each time the mini player opens.
     SetRandomSkin(bool),

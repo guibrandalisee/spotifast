@@ -314,6 +314,14 @@ msgstr "Çalma listesi olarak kaydet"
 msgid "Clear queue"
 msgstr "Sırayı temizle"
 
+#: src/ui/widgets.rs
+msgid "Remove from queue"
+msgstr "Sıradan kaldır"
+
+#: src/ui/keys.rs
+msgid "Queue: remove the focused song from Playing next"
+msgstr "Sıra: seçili şarkıyı Sıradaki bölümünden kaldır"
+
 #: src/ui/queue.rs:241
 msgid "Playing from"
 msgstr "Şuradan çalınıyor"
@@ -3204,3 +3212,54 @@ msgstr "Çevrimdışı kullanılabilir"
 #~ msgid "Radio comes from playback on this computer. Turn it on in Settings."
 #~ msgstr ""
 #~ "Radyo bu bilgisayarda çalma özelliğinden gelir. Ayarlar'dan etkinleştirin."
+
+msgid "The lyrics service is temporarily unavailable. Please try again later."
+msgstr "Şarkı sözü hizmeti geçici olarak kullanılamıyor. Lütfen daha sonra yeniden dene."
+
+msgid "Lyrics translation"
+msgstr "Şarkı sözü çevirisi"
+
+msgid "Translate lyrics"
+msgstr "Şarkı sözlerini çevir"
+
+msgid "DeepL API key"
+msgstr "DeepL API anahtarı"
+
+msgid "Show each line in the interface language under the original. Off by default."
+msgstr "Her satırı orijinalin altında arayüz dilinde gösterir. Varsayılan olarak kapalıdır."
+
+msgid "A free key from deepl.com works. Only the lyrics are sent to DeepL, and the key stays in the system credential store."
+msgstr "deepl.com'dan ücretsiz bir anahtar yeterlidir. DeepL'e yalnızca şarkı sözleri gönderilir ve anahtar sistemin kimlik bilgisi deposunda kalır."
+
+msgid "Remove key"
+msgstr "Anahtarı kaldır"
+
+msgid "The system credential store did not keep the key. It works until Spotifast closes."
+msgstr "Sistemin kimlik bilgisi deposu anahtarı saklamadı. Spotifast kapanana kadar çalışır."
+
+msgid "Key saved."
+msgstr "Anahtar kaydedildi."
+
+msgid "Save key"
+msgstr "Anahtarı kaydet"
+
+msgid "Add a DeepL API key in Settings to translate lyrics."
+msgstr "Şarkı sözlerini çevirmek için Ayarlar'da bir DeepL API anahtarı ekle."
+
+msgid "Translating…"
+msgstr "Çevriliyor…"
+
+msgid "DeepL did not accept the API key. Check it in Settings."
+msgstr "DeepL API anahtarını kabul etmedi. Ayarlar'dan kontrol et."
+
+msgid "This month's DeepL translation quota is used up."
+msgstr "Bu ayın DeepL çeviri kotası doldu."
+
+msgid "DeepL is unavailable right now. Turn translation off and on to try again."
+msgstr "DeepL şu anda kullanılamıyor. Yeniden denemek için çeviriyi kapatıp aç."
+
+msgid "Hide translation"
+msgstr "Çeviriyi gizle"
+
+msgid "Couldn't translate the lyrics: {error}"
+msgstr "Şarkı sözleri çevrilemedi: {error}"

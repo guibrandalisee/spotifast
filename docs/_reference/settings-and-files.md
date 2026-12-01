@@ -22,11 +22,14 @@ Spotifast follows each platform's conventions. On Linux:
 | Legacy playback credential | `~/.local/state/spotifast/credentials/` | Removed after migration or sign-out |
 | Proxy password | System credential store | Clear the password and apply the manual proxy settings |
 | Legacy proxy password | `~/.local/state/spotifast/proxy_password` | Removed after protected migration |
+| DeepL API key (personal fork) | System credential store | Use Remove key in Settings, under Lyrics translation |
 | Last session | `~/.local/state/spotifast/session.json` | Yes |
 | Play history | `~/.local/state/spotifast/history.json` | Yes |
+| Listening statistics (personal fork) | `~/.local/state/spotifast/stats.json` | Yes, Your stats starts again |
 | Audio cache | `~/.cache/spotifast/audio/` | Always |
 | Artwork cache | `~/.cache/spotifast/art/` | Always |
 | Lyrics cache | `~/.cache/spotifast/lyrics/` | Always |
+| Lyrics translation cache (personal fork) | `~/.cache/spotifast/lyrics/translation-*.json` | Always |
 | Account-scoped playlist page cache | `~/.cache/spotifast/playlists/<account-id>/` | Always |
 | Last verified playlist library | `~/.cache/spotifast/offline-library.json` | Always |
 | Last run's log | `~/.local/state/spotifast/spotifast.log` | Always |
@@ -36,8 +39,10 @@ Clearing caches never signs you out. Sign-out from Settings covers the shared
 and personal Web API grants and the independent playback credential.
 
 The local session also remembers Shuffle, Repeat, playlist text filters, the
-library text filter, and the Back/Forward navigation history. The queue and
-lyrics panels retain which one was open. These choices survive restarts;
+library text filter, and the Back/Forward navigation history. The queue,
+lyrics and Now playing panels retain which one was open (`now_playing_open`;
+the Now playing view and the lyrics share one column, so only one of them is
+ever restored). These choices survive restarts;
 initial idle playback snapshots do not reset the remembered playback modes.
 Changes made through Spotify Connect during active playback still update them.
 Older session files remain readable and use the previous defaults for fields
@@ -158,10 +163,17 @@ left without a manifest reference by an interrupted replacement.
 Since 0.10.0, the artwork loader shares downloaded image bytes with
 the background cache writer instead of making a separate copy. Visible library
 cards and collection covers request 640-pixel artwork for sharper HiDPI output;
-compact rows and softened placeholders keep using 64-pixel thumbnails. Up to 64
-softened 256-pixel covers may be retained in addition to the existing artwork
-budget, and their downloaded JPEG bytes are released after decoding. A failed
+compact rows and softened placeholders keep using 64-pixel thumbnails. Artwork
+is retained in RAM only while requested by the visible interface. At the end of
+each UI pass, unused covers and artist photos are forgotten by the byte, decoded
+image and texture loaders, without deleting their disk cache. Returning to an
+image reads that file asynchronously. In-flight reads finish before eviction so
+rapid navigation does not duplicate pending requests. Softened 256-pixel previews
+are also discarded when unused, and the lyrics backdrop is released when its
+view is closed. Downloaded JPEG bytes are released after decoding. A failed
 cache write does not prevent the downloaded image from being displayed.
+Softened previews are generated only for a visible header waiting for its full
+cover, rather than prepared and held for every visible sidebar row.
 Softened previews reuse egui's decoded artwork after its encoded bytes have
 been released, without repeatedly reading the disk cache or downloading again.
 
@@ -282,6 +294,7 @@ main fields are:
 | `winamp_window` | `false` | The window is the Winamp mini player |
 | `winamp_show_taskbar` | `true` | Windows since 0.8.0, and Linux X11 sessions: show the Winamp window's taskbar button; the main window always keeps its button. Wayland and macOS ignore it |
 | `custom_titlebar` | `false` | Windows only, since 0.10.0: draw Spotifast's own title bar and window buttons instead of the standard Windows ones |
+| `open_spotify_links` | `false` | Windows only: at every launch, register this copy of Spotifast for `spotify:` links under `HKCU\Software\Classes\spotify` again if another program took them. Turning it off removes the registration while it still names this copy |
 | `skin` | none | File or folder name in the skins folder; blank uses the built-in skin |
 | `random_skin` | `false` | Since 0.11.0: pick a different skin (built-in or installed) each time the mini player opens; `skin` holds the one picked |
 | `skin_scale` | by display | Screen pixels per skin pixel, 1 to 4 |
@@ -346,7 +359,7 @@ and `--demo-show` adds surfaces on top of it: a comma separated list of
 `collection-loading`, `shuffle-selected`, `shuffle-started`, `library-list`,
 `library-list-narrow`, `library-list-wide`, `library-grid`, `library-grid-narrow`,
 `library-grid-wide`, `rtl`, `player-bar-spectrum`, `player-bar-waveform`,
-`lyrics-fullscreen-view`, `lyrics-fullscreen-instrumental`, `signed-out`, and `connecting`. The Library variants show the list or cover grid with
+`lyrics-fullscreen-view`, `lyrics-fullscreen-instrumental`, `lyrics-translated`, `signed-out`, and `connecting`. The Library variants show the list or cover grid with
 a normal, narrow, or wide sidebar and collapsed artwork for matching captures.
 `shuffle-selected` and `shuffle-started` capture the selected-mode and
 playback-started outcomes of a collection Shuffle click. `update` shows a sample

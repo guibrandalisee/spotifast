@@ -278,6 +278,9 @@ pub struct Settings {
     pub sidebar_grid: bool,
     pub sidebar_width: f32,
     pub lyrics_width: f32,
+    /// Show each lyrics line in the interface language under the original,
+    /// through the user's DeepL API key. Off by default.
+    pub translate_lyrics: bool,
     pub queue_width: f32,
     /// Use compact single-line rows without cover art in track lists.
     pub tracklist_compact: bool,
@@ -323,6 +326,10 @@ pub struct Settings {
     /// Windows: draw Spotifast's own title bar and window buttons instead of
     /// the standard Windows frame.
     pub custom_titlebar: bool,
+    /// Windows: keep `spotify:` links opening in this copy of Spotifast,
+    /// registering it again at launch when another program took them.
+    /// Off by default; the installer registers the scheme once on its own.
+    pub open_spotify_links: bool,
     /// Skin file or folder name. `None` selects the built-in skin.
     pub skin: Option<String>,
     /// Pick a different skin each time the mini player opens; `skin` holds
@@ -442,6 +449,7 @@ impl Default for Settings {
             sidebar_grid: false,
             sidebar_width: 250.0,
             lyrics_width: 360.0,
+            translate_lyrics: false,
             queue_width: 360.0,
             tracklist_compact: false,
             middle_click_autoscroll: false,
@@ -463,6 +471,7 @@ impl Default for Settings {
             winamp_window: false,
             winamp_show_taskbar: true,
             custom_titlebar: false,
+            open_spotify_links: false,
             skin: None,
             random_skin: false,
             skin_scale: None,
@@ -925,6 +934,15 @@ mod tests {
         assert!(settings.system_theme_cache.is_none());
         assert_eq!(settings.theme, ThemeChoice::Dark);
         assert_eq!(settings.volume, 37);
+    }
+
+    #[test]
+    fn lyrics_translation_is_off_unless_it_was_turned_on() {
+        assert!(!Settings::default().translate_lyrics);
+        let older: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!older.translate_lyrics);
+        let on: Settings = serde_json::from_str(r#"{"translate_lyrics":true}"#).unwrap();
+        assert!(on.translate_lyrics);
     }
 
     #[test]
@@ -1552,6 +1570,8 @@ pub struct SessionState {
     pub window_pos: Option<[f32; 2]>,
     /// Whether the queue panel was open.
     pub queue_open: Option<bool>,
+    /// Whether the Now playing panel was open; absent in older sessions.
+    pub now_playing_open: Option<bool>,
     /// Which tab the queue panel showed: `queue` or `recents`.
     pub queue_tab: Option<String>,
     /// Last outer position of the Winamp window.

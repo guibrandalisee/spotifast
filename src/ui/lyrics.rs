@@ -11,6 +11,98 @@ use super::widgets;
 
 const LINE_SIZE: f32 = 19.0;
 const LINE_GAP: f32 = 10.0;
+
+fn failure_message(locale: crate::i18n::Locale, error: &str) -> String {
+    if error == crate::lyrics::SERVICE_UNAVAILABLE {
+        gettext(
+            locale,
+            "The lyrics service is temporarily unavailable. Please try again later.",
+        )
+        .into()
+    } else {
+        gettext(
+            locale,
+            // Translators: Keep {error} unchanged. It is the original failure detail.
+            "Couldn't fetch the lyrics: {error}",
+        )
+        .replace("{error}", error)
+    }
+}
+
+/// Why the translation is not shown under the lines, when it is on.
+fn translation_note(app: &App) -> Option<String> {
+    if !app.settings.translate_lyrics {
+        return None;
+    }
+    let locale = app.locale;
+    if app.translation_key_saved == Some(false) {
+        return Some(
+            gettext(
+                locale,
+                "Add a DeepL API key in Settings to translate lyrics.",
+            )
+            .into(),
+        );
+    }
+    match &app.lyrics_translation {
+        Loadable::Loading => Some(gettext(locale, "Translating…").into()),
+        Loadable::Failed(code) => Some(translation_failure(locale, code)),
+        _ => None,
+    }
+}
+
+fn translation_failure(locale: crate::i18n::Locale, code: &str) -> String {
+    match code {
+        crate::translate::KEY_REJECTED => gettext(
+            locale,
+            "DeepL did not accept the API key. Check it in Settings.",
+        )
+        .into(),
+        crate::translate::QUOTA_EXCEEDED => {
+            gettext(locale, "This month's DeepL translation quota is used up.").into()
+        }
+        crate::translate::UNAVAILABLE => gettext(
+            locale,
+            "DeepL is unavailable right now. Turn translation off and on to try again.",
+        )
+        .into(),
+        error => gettext(
+            locale,
+            // Translators: Keep {error} unchanged. It is the original failure detail.
+            "Couldn't translate the lyrics: {error}",
+        )
+        .replace("{error}", error),
+    }
+}
+
+/// The header's translate switch, lit while translation is on.
+fn translate_button(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    idle: Color32,
+    hover: Color32,
+    accent: Color32,
+) {
+    let on = app.settings.translate_lyrics;
+    let tooltip = if on {
+        gettext(app.locale, "Hide translation")
+    } else {
+        gettext(app.locale, "Translate lyrics")
+    };
+    let color = if on { accent } else { idle };
+    let hover = if on { accent } else { hover };
+    if theme::icon_button(ui, Icon::Globe, 18.0, color, hover, &tooltip).clicked() {
+        app.actions.push(Action::ToggleLyricsTranslation);
+    }
+}
+
+/// The translation of a line, unless it says nothing the line does not.
+fn translated<'a>(translations: Option<&'a [String]>, index: usize, line: &str) -> Option<&'a str> {
+    translations?
+        .get(index)
+        .map(|text| text.trim())
+        .filter(|text| !text.is_empty() && *text != line.trim())
+}
 /// Where the line being sung sits, as a fraction of the visible lyrics from
 /// the top: high up, so the lines to come fill most of the view.
 const SUNG_LINE_AT: f32 = 0.2;
@@ -53,13 +145,69 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
                 .inner_margin(Margin::symmetric(12, 12)),
         );
     let response = panel.show(ui, |ui| {
-        let window_controls = super::window_controls_reservation(
-            ui.ctx(),
-            app.show_queue_panel,
-            app.show_lyrics_panel,
-            ui.available_width(),
-        );
-        ui.add_space(window_controls.lyrics_top);
+        // The lyrics own the top of the panel even with the queue docked
+        // under them, so they are the ones to clear the window controls.
+        let window_controls =
+            super::window_controls_reservation(ui.ctx(), false, true, ui.available_width());
+        // The Now playing view shares this column; the lyrics win should a
+        // damaged session ever claim both.
+        let body: PanelBody = if app.show_lyrics_panel {
+            panel_body
+        } else {
+            super::now_playing::panel_body
+        };
+        if app.show_queue_panel {
+            with_queue_dock(app, ui, window_controls.lyrics_top, body);
+        } else {
+            body(app, ui, window_controls.lyrics_top);
+        }
+    });
+    let current_width = response.response.rect.width();
+    if (app.settings.lyrics_width - current_width).abs() > 1.0
+        && super::panel_width_chosen(ui.ctx(), "lyrics-panel", &fit)
+    {
+        app.settings.lyrics_width = current_width;
+        app.actions.push(Action::SettingsChanged);
+    }
+}
+
+/// What fills the right column above the queue dock: the lyrics or the Now
+/// playing view.
+type PanelBody = fn(&mut App, &mut egui::Ui, f32);
+
+/// The lyrics (or the Now playing view) over the whole panel with the queue
+/// docked at the bottom: the next song while the dock is closed, the whole
+/// queue once it is opened.
+fn with_queue_dock(app: &mut App, ui: &mut egui::Ui, window_top: f32, body: PanelBody) {
+    let palette = app.palette;
+    let ctx = ui.ctx().clone();
+    let id = egui::Id::new("queue-dock-open");
+    let open = ctx
+        .data_mut(|data| data.get_persisted::<bool>(id))
+        .unwrap_or(false);
+    let progress = ctx.animate_bool_with_time(id.with("progress"), open, 0.18);
+    let full = ui.available_rect_before_wrap();
+    let height = super::queue::dock_height(full.height(), progress);
+    let dock = Rect::from_min_max(pos2(full.left(), full.bottom() - height), full.max);
+    let mut lyrics = ui.new_child(UiBuilder::new().id_salt("lyrics-above-dock").max_rect(full));
+    body(app, &mut lyrics, window_top);
+    super::queue::dock_fade(ui, &palette, dock);
+    let mut toggle = false;
+    super::queue::dock(app, &ctx, dock, open, &mut toggle);
+    // The panel sizes itself from what its own ui used, and the lyrics and
+    // the dock draw in children and a layer of their own: claim the room.
+    ui.advance_cursor_after_rect(full);
+    if toggle {
+        ctx.data_mut(|data| data.insert_persisted(id, !open));
+    }
+}
+
+/// The lyrics header and words, alone in a panel or as the upper half of the
+/// panel they share with the queue. `window_top` clears the window controls.
+pub(super) fn panel_body(app: &mut App, ui: &mut egui::Ui, window_top: f32) {
+    let palette = app.palette;
+    {
+        ui.add_space(window_top);
         ui.horizontal(|ui| {
             ui.add_space(4.0);
             theme::text(
@@ -93,6 +241,7 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
                 {
                     app.actions.push(Action::SetLyricsFullscreen(true));
                 }
+                translate_button(app, ui, palette.secondary, palette.text, palette.accent);
                 let loaded = matches!(&app.lyrics, Loadable::Loaded(Some(_)));
                 if loaded
                     && !app.lyrics_following
@@ -111,13 +260,6 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
         });
         ui.add_space(8.0);
         contents(app, ui);
-    });
-    let current_width = response.response.rect.width();
-    if (app.settings.lyrics_width - current_width).abs() > 1.0
-        && super::panel_width_chosen(ui.ctx(), "lyrics-panel", &fit)
-    {
-        app.settings.lyrics_width = current_width;
-        app.actions.push(Action::SettingsChanged);
     }
 }
 
@@ -139,12 +281,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
             return;
         }
         Loadable::Failed(error) => {
-            let message = gettext(
-                app.locale,
-                // Translators: Keep {error} unchanged. It is the original failure detail.
-                "Couldn't fetch the lyrics: {error}",
-            )
-            .replace("{error}", error);
+            let message = failure_message(app.locale, error);
             ui.add_space(8.0);
             theme::text(ui, message, theme::regular(13.0), palette.secondary);
             ui.add_space(8.0);
@@ -177,6 +314,11 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
         Loadable::Loaded(Some(lyrics)) => lyrics.clone(),
     };
 
+    let translations = app.lyrics_translation_lines().map(<[String]>::to_vec);
+    if let Some(note) = translation_note(app) {
+        theme::text(ui, note, theme::regular(12.5), palette.secondary);
+        ui.add_space(6.0);
+    }
     let active = lyrics.active_line(now.position_ms);
     let follow = app.lyrics_following && app.lyrics_line_shown != Some(active);
     // The line being sung is bold and in the accent colour; every other
@@ -242,7 +384,17 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
                     )
                 };
                 crate::autoscroll::row(ui, &response);
-                let rect = response.rect;
+                let mut rect = response.rect;
+                // The translation sits under its line, quieter and smaller,
+                // and follows it when the line is sung.
+                if let Some(translation) = translated(translations.as_deref(), index, text) {
+                    let under = ui.add(egui::Label::new(
+                        egui::RichText::new(translation)
+                            .font(theme::regular(LINE_SIZE - 4.0))
+                            .color(color.gamma_multiply(0.8)),
+                    ));
+                    rect = rect.union(under.rect);
+                }
                 if lyrics.synced
                     && response.clicked()
                     && let Some(at_ms) = line.at_ms
@@ -372,13 +524,7 @@ fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
                 gettext(app.locale, "No lyrics found for this track."),
             ),
             Loadable::Failed(error) => (
-                gettext(
-                    app.locale,
-                    // Translators: Keep {error} unchanged. It is the original failure detail.
-                    "Couldn't fetch the lyrics: {error}",
-                )
-                .replace("{error}", error)
-                .into(),
+                failure_message(app.locale, error).into(),
                 Default::default(),
             ),
             Loadable::NotLoaded | Loadable::Loading => {
@@ -489,20 +635,54 @@ fn background(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
         .lyrics_backdrop
         .texture(ui.ctx(), app.backend.art(), art.as_deref())
     {
-        painter.image(
-            texture.id(),
-            rect,
-            cover_uv(rect.size(), texture.size_vec2()),
-            Color32::from_gray(180),
-        );
+        // One opaque draw carries the dimming and the darker foot as vertex
+        // colours. Painting them as separate translucent layers rounded the
+        // near-black result to eight bits after every layer, and the
+        // renderer's dither cannot rescue a black layer, so the glow showed
+        // bands. A single pass is quantised, and dithered, once.
+        let uv = cover_uv(rect.size(), texture.size_vec2());
+        let [top, bottom] = backdrop_shades();
+        let mut mesh = egui::Mesh::with_texture(texture.id());
+        for (pos, uv, color) in [
+            (rect.left_top(), uv.left_top(), top),
+            (rect.right_top(), uv.right_top(), top),
+            (rect.right_bottom(), uv.right_bottom(), bottom),
+            (rect.left_bottom(), uv.left_bottom(), bottom),
+        ] {
+            mesh.vertices.push(egui::epaint::Vertex { pos, uv, color });
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        painter.add(egui::Shape::mesh(mesh));
+        return;
     }
-    painter.rect_filled(rect, 0.0, Color32::from_black_alpha(120));
+    painter.rect_filled(rect, 0.0, Color32::from_black_alpha(BACKDROP_DIM));
     widgets::paint_vertical_gradient(
         ui,
         rect,
         Color32::from_black_alpha(0),
-        Color32::from_black_alpha(95),
+        Color32::from_black_alpha(BACKDROP_FOOT),
     );
+}
+
+/// The artwork behind fullscreen lyrics is drawn at this grey.
+const BACKDROP_TINT: u8 = 180;
+/// Then dimmed by black at this opacity.
+const BACKDROP_DIM: u8 = 120;
+/// And darkened towards the bottom by black reaching this opacity.
+const BACKDROP_FOOT: u8 = 95;
+
+/// The top and bottom multipliers that paint the backdrop artwork tinted,
+/// dimmed and darkened towards the foot in a single pass, matching the
+/// three layers it replaces.
+fn backdrop_shades() -> [Color32; 2] {
+    let keep = |alpha: u8| 1.0 - alpha as f32 / 255.0;
+    let top = BACKDROP_TINT as f32 * keep(BACKDROP_DIM);
+    let bottom = top * keep(BACKDROP_FOOT);
+    [
+        Color32::from_gray(top.round() as u8),
+        Color32::from_gray(bottom.round() as u8),
+    ]
 }
 
 fn cover_uv(view: egui::Vec2, image: egui::Vec2) -> Rect {
@@ -537,6 +717,7 @@ fn fullscreen_header(app: &mut App, ui: &mut egui::Ui) {
             {
                 app.actions.push(Action::SetLyricsFullscreen(false));
             }
+            translate_button(app, ui, palette.text, palette.text, palette.accent);
             let loaded = matches!(&app.lyrics, Loadable::Loaded(Some(_)));
             if loaded
                 && !app.lyrics_following
@@ -608,12 +789,7 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
             return;
         }
         Loadable::Failed(error) => {
-            let message = gettext(
-                app.locale,
-                // Translators: Keep {error} unchanged. It is the original failure detail.
-                "Couldn't fetch the lyrics: {error}",
-            )
-            .replace("{error}", error);
+            let message = failure_message(app.locale, error);
             ui.add_space(8.0);
             theme::text(ui, message, theme::regular(13.0), palette.text);
             ui.add_space(8.0);
@@ -646,6 +822,16 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
         Loadable::Loaded(Some(lyrics)) => lyrics.clone(),
     };
 
+    let translations = app.lyrics_translation_lines().map(<[String]>::to_vec);
+    if let Some(note) = translation_note(app) {
+        theme::text(
+            ui,
+            note,
+            theme::regular(13.0),
+            palette.text.gamma_multiply(0.7),
+        );
+        ui.add_space(8.0);
+    }
     let active = lyrics.active_line(now.position_ms);
     // A Follow click resets the remembered line after drawing. Other frames
     // record the shown line before any line-click action restores following.
@@ -733,13 +919,24 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 let edge = ((center - viewport.top()).min(viewport.bottom() - center)
                     / (size * 2.0))
                     .clamp(0.0, 1.0);
-                let response = ui
+                let translation = translated(translations.as_deref(), index, text);
+                let (response, under) = ui
                     .scope(|ui| {
                         ui.multiply_opacity(edge * edge * (3.0 - 2.0 * edge));
-                        ui.add(egui::Label::new(galley).sense(sense))
+                        let response = ui.add(egui::Label::new(galley).sense(sense));
+                        let under = translation.map(|translation| {
+                            ui.add_space(4.0);
+                            ui.add(egui::Label::new(
+                                egui::RichText::new(translation)
+                                    .font(theme::regular((size * 0.55).max(16.0)))
+                                    .color(color.gamma_multiply(0.75)),
+                            ))
+                            .rect
+                        });
+                        (response, under)
                     })
                     .inner;
-                let rect = response.rect;
+                let rect = under.map_or(response.rect, |under| response.rect.union(under));
                 if lyrics.synced
                     && response.clicked()
                     && let Some(at_ms) = line.at_ms
@@ -792,7 +989,27 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fullscreen_content_width, preferred_backdrop_art};
+    use super::{
+        BACKDROP_DIM, BACKDROP_FOOT, BACKDROP_TINT, backdrop_shades, failure_message,
+        fullscreen_content_width, preferred_backdrop_art,
+    };
+
+    #[test]
+    fn service_outages_are_explained_in_the_selected_language() {
+        use crate::i18n::Locale;
+        assert_eq!(
+            failure_message(Locale::English, crate::lyrics::SERVICE_UNAVAILABLE),
+            "The lyrics service is temporarily unavailable. Please try again later."
+        );
+        assert_eq!(
+            failure_message(Locale::PortugueseBrazil, crate::lyrics::SERVICE_UNAVAILABLE),
+            "O serviço de letras está temporariamente indisponível. Tente novamente mais tarde."
+        );
+        assert_eq!(
+            failure_message(Locale::English, "unexpected answer from LRCLIB"),
+            "Couldn't fetch the lyrics: unexpected answer from LRCLIB"
+        );
+    }
 
     #[test]
     fn fullscreen_backdrop_prefers_small_art_with_large_art_as_fallback() {
@@ -807,6 +1024,26 @@ mod tests {
             Some(large)
         );
         assert_eq!(preferred_backdrop_art(None, None), None);
+    }
+
+    /// The single-pass backdrop must look like the tint, dim and foot
+    /// layers it replaced, to within one step for any artwork level.
+    #[test]
+    fn backdrop_shades_match_the_layers_they_replace() {
+        let [top, bottom] = backdrop_shades();
+        let layered = |artwork: f32, foot: u8| {
+            let tinted = artwork * BACKDROP_TINT as f32 / 255.0;
+            let dimmed = tinted * (1.0 - BACKDROP_DIM as f32 / 255.0);
+            dimmed * (1.0 - foot as f32 / 255.0)
+        };
+        for artwork in [0.0, 12.0, 40.0, 128.0, 255.0] {
+            let single_top = artwork * top.r() as f32 / 255.0;
+            let single_bottom = artwork * bottom.r() as f32 / 255.0;
+            assert!((single_top - layered(artwork, 0)).abs() <= 1.0);
+            assert!((single_bottom - layered(artwork, BACKDROP_FOOT)).abs() <= 1.0);
+        }
+        assert_eq!(top.a(), 255, "the backdrop is opaque");
+        assert!(bottom.r() < top.r(), "the foot is darker");
     }
 
     #[test]

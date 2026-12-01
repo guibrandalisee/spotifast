@@ -63,7 +63,9 @@ Microsoft Basic Display Adapter, it may not start; install the machine's
 graphics driver, or enable GPU acceleration for the virtual machine.
 
 To choose which app opens Spotify links, use **Settings → Apps → Default apps**
-in Windows.
+in Windows. The Spotify app takes `spotify:` links back each time it starts;
+Spotifast's **Settings → Playback → Open Spotify links in Spotifast** takes
+them again at every launch, and also registers a copy run from the zip.
 
 ## Linux
 

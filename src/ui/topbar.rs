@@ -199,7 +199,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let window_controls = super::window_controls_reservation(
         ui.ctx(),
         app.show_queue_panel,
-        app.show_lyrics_panel,
+        app.show_lyrics_panel || app.show_now_playing_panel,
         width,
     );
     // Where the titlebar used to be: the bar grows upwards into that space and
@@ -436,6 +436,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                             });
                         }
                         super::widgets::menu_separator(ui, &palette);
+                        if super::widgets::menu_item(
+                            ui,
+                            &palette,
+                            Some(Icon::TrendingUp),
+                            &gettext(locale, "Your stats"),
+                        ) {
+                            app.actions.push(Action::Open(Page::Stats));
+                        }
                         if super::widgets::menu_item(
                             ui,
                             &palette,

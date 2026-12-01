@@ -314,6 +314,14 @@ msgstr "Opslaan als playlist"
 msgid "Clear queue"
 msgstr "Wachtrij wissen"
 
+#: src/ui/widgets.rs
+msgid "Remove from queue"
+msgstr "Verwijderen uit wachtrij"
+
+#: src/ui/keys.rs
+msgid "Queue: remove the focused song from Playing next"
+msgstr "Wachtrij: geselecteerd nummer uit Hierna verwijderen"
+
 #: src/ui/queue.rs:241
 msgid "Playing from"
 msgstr "Afspelen uit"
@@ -3217,3 +3225,54 @@ msgstr "Offline beschikbaar"
 #~ msgid "Radio comes from playback on this computer. Turn it on in Settings."
 #~ msgstr ""
 #~ "Radio komt van afspelen op deze computer. Schakel het in via Instellingen."
+
+msgid "The lyrics service is temporarily unavailable. Please try again later."
+msgstr "De songtekstdienst is tijdelijk niet beschikbaar. Probeer het later opnieuw."
+
+msgid "Lyrics translation"
+msgstr "Songtekstvertaling"
+
+msgid "Translate lyrics"
+msgstr "Songteksten vertalen"
+
+msgid "DeepL API key"
+msgstr "DeepL-API-sleutel"
+
+msgid "Show each line in the interface language under the original. Off by default."
+msgstr "Toont elke regel in de taal van de interface onder het origineel. Standaard uit."
+
+msgid "A free key from deepl.com works. Only the lyrics are sent to DeepL, and the key stays in the system credential store."
+msgstr "Een gratis sleutel van deepl.com werkt. Alleen de songteksten worden naar DeepL gestuurd, en de sleutel blijft in de referentieopslag van het systeem."
+
+msgid "Remove key"
+msgstr "Sleutel verwijderen"
+
+msgid "The system credential store did not keep the key. It works until Spotifast closes."
+msgstr "De referentieopslag van het systeem heeft de sleutel niet bewaard. Hij werkt tot Spotifast wordt gesloten."
+
+msgid "Key saved."
+msgstr "Sleutel opgeslagen."
+
+msgid "Save key"
+msgstr "Sleutel opslaan"
+
+msgid "Add a DeepL API key in Settings to translate lyrics."
+msgstr "Voeg in Instellingen een DeepL-API-sleutel toe om songteksten te vertalen."
+
+msgid "Translating…"
+msgstr "Bezig met vertalen…"
+
+msgid "DeepL did not accept the API key. Check it in Settings."
+msgstr "DeepL heeft de API-sleutel niet geaccepteerd. Controleer hem in Instellingen."
+
+msgid "This month's DeepL translation quota is used up."
+msgstr "Het DeepL-vertaaltegoed van deze maand is op."
+
+msgid "DeepL is unavailable right now. Turn translation off and on to try again."
+msgstr "DeepL is nu niet beschikbaar. Zet vertalen uit en weer aan om het opnieuw te proberen."
+
+msgid "Hide translation"
+msgstr "Vertaling verbergen"
+
+msgid "Couldn't translate the lyrics: {error}"
+msgstr "Kon de songtekst niet vertalen: {error}"

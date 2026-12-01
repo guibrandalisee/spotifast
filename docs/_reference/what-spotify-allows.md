@@ -79,6 +79,10 @@ The Web API and librespot do not provide these features:
   support its protocol. Spotifast's pins are local and are stored in
   `settings.json`. See [issue #31](https://github.com/crmne/spotifast/issues/31).
 - **Editing playlist folders.** librespot can only read them.
+- **Removing or reordering songs in another device's queue.** The Web API
+  can only read a Connect device's queue and append to it. Spotifast removes
+  and reorders *Playing next* rows only while this computer is the player,
+  by rewriting its own engine's queue.
 - **Smart Shuffle, Jam, Blend, and similar Spotify features.** Spotify
   generates these for its own clients. Spotifast only has plain shuffle.
 - **Lossless audio.** librespot does not receive lossless streams. Spotifast

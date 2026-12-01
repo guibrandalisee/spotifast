@@ -1,8 +1,10 @@
 src/ui/sidebar.rs
+src/ui/stats.rs
 src/i18n.rs
 src/ui/player_bar.rs
 src/ui/queue.rs
 src/ui/lyrics.rs
+src/ui/now_playing.rs
 src/ui/widgets.rs
 src/app.rs
 src/ui/settings.rs

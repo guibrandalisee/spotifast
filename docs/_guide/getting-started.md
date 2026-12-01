@@ -100,7 +100,15 @@ appears in English. See [Translating Spotifast](/translating/) to help.
 
 On macOS, opening Spotifast makes it available for Spotify links. If Spotify's
 own app is installed too, macOS uses whichever app last registered for them.
-On Windows, choose the app in **Settings → Apps → Default apps**.
+On Windows, the installer registers Spotifast for `spotify:` links, but the
+Spotify app takes them back each time it starts, and a copy run from the zip
+is not registered at all. Turn on **Settings → Playback → Open Spotify links in
+Spotifast** and Spotifast registers itself again, for your user only, every
+time it starts. If you picked an app for Spotify links in Windows'
+**Settings → Apps → Default apps**, that choice wins; pick Spotifast there.
+Links to `open.spotify.com` always open in the browser first: Windows does not
+let a desktop app take over a website's addresses. Use the page's button that
+opens the app, or run `spotifast <link>` with the copied address.
 
 On Linux, after installing the current app launcher:
 

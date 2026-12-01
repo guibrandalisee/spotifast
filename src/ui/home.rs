@@ -650,6 +650,7 @@ fn track_list(
                 show_cover: !app.settings.tracklist_compact,
                 show_album: true,
                 show_play_count: false,
+                show_release_date: false,
                 added_at: None,
                 added_by: None,
                 show_added_by: false,
@@ -683,6 +684,18 @@ fn top_tracks(app: &mut App, ui: &mut egui::Ui) {
         Some(Page::TopSongs),
         Some(&more),
     );
+    let palette = app.palette;
+    if theme::link(
+        ui,
+        gettext(app.locale, "See your listening stats"),
+        theme::semibold(14.0),
+        palette.secondary,
+    )
+    .clicked()
+    {
+        app.actions.push(Action::Open(Page::Stats));
+    }
+    ui.add_space(16.0);
 }
 
 fn recommendations(app: &mut App, ui: &mut egui::Ui) {

@@ -317,6 +317,14 @@ msgstr ""
 msgid "Clear queue"
 msgstr ""
 
+#: src/ui/widgets.rs
+msgid "Remove from queue"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Queue: remove the focused song from Playing next"
+msgstr ""
+
 #: src/ui/queue.rs:241
 msgid "Playing from"
 msgstr ""
@@ -3087,4 +3095,74 @@ msgstr ""
 
 #: src/ui/collection.rs src/theme.rs
 msgid "Available offline"
+msgstr ""
+
+#: src/ui/lyrics.rs
+msgid "The lyrics service is temporarily unavailable. Please try again later."
+msgstr ""
+
+#: src/ui/settings.rs
+msgid "Lyrics translation"
+msgstr ""
+
+#: src/ui/settings.rs src/ui/lyrics.rs
+msgid "Translate lyrics"
+msgstr ""
+
+#: src/ui/settings.rs
+msgid "DeepL API key"
+msgstr ""
+
+#: src/ui/settings.rs
+msgid "Show each line in the interface language under the original. Off by default."
+msgstr ""
+
+#: src/ui/settings.rs
+msgid "A free key from deepl.com works. Only the lyrics are sent to DeepL, and the key stays in the system credential store."
+msgstr ""
+
+#: src/ui/settings.rs
+msgid "Remove key"
+msgstr ""
+
+#: src/ui/settings.rs
+msgid "The system credential store did not keep the key. It works until Spotifast closes."
+msgstr ""
+
+#: src/ui/settings.rs
+msgid "Key saved."
+msgstr ""
+
+#: src/ui/settings.rs
+msgid "Save key"
+msgstr ""
+
+#: src/ui/lyrics.rs
+msgid "Add a DeepL API key in Settings to translate lyrics."
+msgstr ""
+
+#: src/ui/lyrics.rs
+msgid "Translating…"
+msgstr ""
+
+#: src/ui/lyrics.rs
+msgid "DeepL did not accept the API key. Check it in Settings."
+msgstr ""
+
+#: src/ui/lyrics.rs
+msgid "This month's DeepL translation quota is used up."
+msgstr ""
+
+#: src/ui/lyrics.rs
+msgid "DeepL is unavailable right now. Turn translation off and on to try again."
+msgstr ""
+
+#: src/ui/lyrics.rs
+msgid "Hide translation"
+msgstr ""
+
+#. Translators: Keep {error} unchanged. It is the original failure detail.
+#: src/ui/lyrics.rs
+#, rust-format
+msgid "Couldn't translate the lyrics: {error}"
 msgstr ""

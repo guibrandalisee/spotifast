@@ -310,6 +310,14 @@ msgstr "另存为歌单"
 msgid "Clear queue"
 msgstr "清空队列"
 
+#: src/ui/widgets.rs
+msgid "Remove from queue"
+msgstr "从播放队列中移除"
+
+#: src/ui/keys.rs
+msgid "Queue: remove the focused song from Playing next"
+msgstr "播放队列：从“接下来播放”中移除所选歌曲"
+
 #: src/ui/queue.rs:241
 msgid "Playing from"
 msgstr "播放来源"
@@ -3111,3 +3119,54 @@ msgstr "可离线播放"
 
 #~ msgid "Radio comes from playback on this computer. Turn it on in Settings."
 #~ msgstr "电台来自这台电脑上的播放。请在设置中开启。"
+
+msgid "The lyrics service is temporarily unavailable. Please try again later."
+msgstr "歌词服务暂时不可用。请稍后再试。"
+
+msgid "Lyrics translation"
+msgstr "歌词翻译"
+
+msgid "Translate lyrics"
+msgstr "翻译歌词"
+
+msgid "DeepL API key"
+msgstr "DeepL API 密钥"
+
+msgid "Show each line in the interface language under the original. Off by default."
+msgstr "在每行原文下方以界面语言显示译文。默认关闭。"
+
+msgid "A free key from deepl.com works. Only the lyrics are sent to DeepL, and the key stays in the system credential store."
+msgstr "可以使用 deepl.com 的免费密钥。只有歌词会发送给 DeepL，密钥保存在系统凭据存储中。"
+
+msgid "Remove key"
+msgstr "移除密钥"
+
+msgid "The system credential store did not keep the key. It works until Spotifast closes."
+msgstr "系统凭据存储未能保留该密钥。在 Spotifast 关闭前仍可使用。"
+
+msgid "Key saved."
+msgstr "密钥已保存。"
+
+msgid "Save key"
+msgstr "保存密钥"
+
+msgid "Add a DeepL API key in Settings to translate lyrics."
+msgstr "请在设置中添加 DeepL API 密钥以翻译歌词。"
+
+msgid "Translating…"
+msgstr "正在翻译…"
+
+msgid "DeepL did not accept the API key. Check it in Settings."
+msgstr "DeepL 未接受该 API 密钥。请在设置中检查。"
+
+msgid "This month's DeepL translation quota is used up."
+msgstr "本月的 DeepL 翻译额度已用完。"
+
+msgid "DeepL is unavailable right now. Turn translation off and on to try again."
+msgstr "DeepL 目前不可用。请关闭再打开翻译以重试。"
+
+msgid "Hide translation"
+msgstr "隐藏翻译"
+
+msgid "Couldn't translate the lyrics: {error}"
+msgstr "无法翻译歌词：{error}"

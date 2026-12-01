@@ -937,6 +937,22 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>) {
     {
         app.actions.push(Action::ToggleLyricsPanel);
     }
+    if theme::icon_button(
+        ui,
+        Icon::Disc,
+        18.0,
+        if app.show_now_playing_panel {
+            palette.accent
+        } else {
+            palette.secondary
+        },
+        palette.text,
+        &gettext(app.locale, "Now playing view"),
+    )
+    .clicked()
+    {
+        app.actions.push(Action::ToggleNowPlayingPanel);
+    }
 }
 
 #[cfg(test)]

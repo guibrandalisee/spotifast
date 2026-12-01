@@ -891,7 +891,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // The traffic lights float over the top-left of the sidebar now, so the
     // first nav row has to start below them.
     let top = 12 + theme::titlebar_inset(ui.ctx()) as i8;
-    let beside = if app.show_queue_panel || app.show_lyrics_panel {
+    let beside = if app.show_queue_panel || app.show_lyrics_panel || app.show_now_playing_panel {
         theme::SIDE_PANEL_MIN_WIDTH
     } else {
         0.0
@@ -1527,7 +1527,6 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
             let reorder_slot = reordering.then_some(pointer).flatten().map(|pos| {
                 (((pos.y - list_top) / row_height).round().max(0.0) as usize).min(entries.len())
             });
-            let art = app.backend.art().clone();
             super::widgets::virtual_rows(ui, entries.len(), row_height, |ui, index| {
                 let entry = &entries[index];
                 let downloaded = match &entry.page {
@@ -1537,12 +1536,6 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                     ),
                     _ => false,
                 };
-                if !app.settings.sidebar_compact
-                    && let Some(image) = &entry.image
-                {
-                    // Prepare the enlarged preview before this row is opened.
-                    app.softened_covers.texture(ui.ctx(), &art, image);
-                }
                 let droppable = entry.liked || entry.editable;
                 let drop_hover = drop_target == Some(index);
                 let active = entry.folder.is_none() && entry.page == current_page;

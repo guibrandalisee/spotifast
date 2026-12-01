@@ -314,6 +314,14 @@ msgstr "Guardar como playlist"
 msgid "Clear queue"
 msgstr "Limpar fila"
 
+#: src/ui/widgets.rs
+msgid "Remove from queue"
+msgstr "Remover da fila"
+
+#: src/ui/keys.rs
+msgid "Queue: remove the focused song from Playing next"
+msgstr "Fila: remover a música selecionada de A seguir"
+
 #: src/ui/queue.rs:241
 msgid "Playing from"
 msgstr "A reproduzir de"
@@ -3217,3 +3225,73 @@ msgstr "Disponível offline"
 
 #~ msgid "Radio comes from playback on this computer. Turn it on in Settings."
 #~ msgstr "A rádio vem da reprodução neste computador. Ativa-a nas Definições."
+
+#: src/ui/lyrics.rs
+msgid "The lyrics service is temporarily unavailable. Please try again later."
+msgstr "O serviço de letras está temporariamente indisponível. Tente novamente mais tarde."
+
+#: src/ui/settings.rs
+msgid "Lyrics translation"
+msgstr "Tradução das letras"
+
+#: src/ui/settings.rs src/ui/lyrics.rs
+msgid "Translate lyrics"
+msgstr "Traduzir letras"
+
+#: src/ui/settings.rs
+msgid "DeepL API key"
+msgstr "Chave da API do DeepL"
+
+#: src/ui/settings.rs
+msgid "Show each line in the interface language under the original. Off by default."
+msgstr "Mostra cada verso no idioma da interface, por baixo do original. Desativado por predefinição."
+
+#: src/ui/settings.rs
+msgid "A free key from deepl.com works. Only the lyrics are sent to DeepL, and the key stays in the system credential store."
+msgstr "Uma chave gratuita do deepl.com funciona. Só a letra é enviada para o DeepL, e a chave fica no cofre de credenciais do sistema."
+
+#: src/ui/settings.rs
+msgid "Remove key"
+msgstr "Remover chave"
+
+#: src/ui/settings.rs
+msgid "The system credential store did not keep the key. It works until Spotifast closes."
+msgstr "O cofre de credenciais do sistema não guardou a chave. Funciona até o Spotifast fechar."
+
+#: src/ui/settings.rs
+msgid "Key saved."
+msgstr "Chave guardada."
+
+#: src/ui/settings.rs
+msgid "Save key"
+msgstr "Guardar chave"
+
+#: src/ui/lyrics.rs
+msgid "Add a DeepL API key in Settings to translate lyrics."
+msgstr "Adicione uma chave da API do DeepL nas Definições para traduzir letras."
+
+#: src/ui/lyrics.rs
+msgid "Translating…"
+msgstr "A traduzir…"
+
+#: src/ui/lyrics.rs
+msgid "DeepL did not accept the API key. Check it in Settings."
+msgstr "O DeepL não aceitou a chave da API. Verifique-a nas Definições."
+
+#: src/ui/lyrics.rs
+msgid "This month's DeepL translation quota is used up."
+msgstr "A quota de tradução do DeepL deste mês esgotou-se."
+
+#: src/ui/lyrics.rs
+msgid "DeepL is unavailable right now. Turn translation off and on to try again."
+msgstr "O DeepL está indisponível neste momento. Desative e ative a tradução para tentar novamente."
+
+#: src/ui/lyrics.rs
+msgid "Hide translation"
+msgstr "Ocultar tradução"
+
+#. Translators: Keep {error} unchanged. It is the original failure detail.
+#: src/ui/lyrics.rs
+#, rust-format
+msgid "Couldn't translate the lyrics: {error}"
+msgstr "Não foi possível traduzir a letra: {error}"

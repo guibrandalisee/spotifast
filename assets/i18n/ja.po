@@ -310,6 +310,14 @@ msgstr "プレイリストとして保存"
 msgid "Clear queue"
 msgstr "再生待ちリストをクリア"
 
+#: src/ui/widgets.rs
+msgid "Remove from queue"
+msgstr "再生待ちリストから削除"
+
+#: src/ui/keys.rs
+msgid "Queue: remove the focused song from Playing next"
+msgstr "再生待ちリスト：選択中の曲を「次に再生」から削除"
+
 #: src/ui/queue.rs:241
 msgid "Playing from"
 msgstr "再生元"
@@ -3189,3 +3197,54 @@ msgstr "オフラインで利用可能"
 #~ msgid "Radio comes from playback on this computer. Turn it on in Settings."
 #~ msgstr ""
 #~ "ラジオはこのコンピューターでの再生で利用できます。設定で有効にしてください。"
+
+msgid "The lyrics service is temporarily unavailable. Please try again later."
+msgstr "歌詞サービスは一時的に利用できません。しばらくしてからもう一度お試しください。"
+
+msgid "Lyrics translation"
+msgstr "歌詞の翻訳"
+
+msgid "Translate lyrics"
+msgstr "歌詞を翻訳"
+
+msgid "DeepL API key"
+msgstr "DeepL API キー"
+
+msgid "Show each line in the interface language under the original. Off by default."
+msgstr "各行の下にインターフェースの言語で訳を表示します。既定ではオフです。"
+
+msgid "A free key from deepl.com works. Only the lyrics are sent to DeepL, and the key stays in the system credential store."
+msgstr "deepl.com の無料キーで使えます。DeepL に送信されるのは歌詞のみで、キーはシステムの資格情報ストアに保存されます。"
+
+msgid "Remove key"
+msgstr "キーを削除"
+
+msgid "The system credential store did not keep the key. It works until Spotifast closes."
+msgstr "システムの資格情報ストアにキーを保存できませんでした。Spotifast を閉じるまでは使えます。"
+
+msgid "Key saved."
+msgstr "キーを保存しました。"
+
+msgid "Save key"
+msgstr "キーを保存"
+
+msgid "Add a DeepL API key in Settings to translate lyrics."
+msgstr "歌詞を翻訳するには、設定で DeepL API キーを追加してください。"
+
+msgid "Translating…"
+msgstr "翻訳中…"
+
+msgid "DeepL did not accept the API key. Check it in Settings."
+msgstr "DeepL が API キーを受け付けませんでした。設定で確認してください。"
+
+msgid "This month's DeepL translation quota is used up."
+msgstr "今月の DeepL 翻訳の上限に達しました。"
+
+msgid "DeepL is unavailable right now. Turn translation off and on to try again."
+msgstr "DeepL は現在利用できません。翻訳をオフにしてからオンにして、もう一度お試しください。"
+
+msgid "Hide translation"
+msgstr "翻訳を隠す"
+
+msgid "Couldn't translate the lyrics: {error}"
+msgstr "歌詞を翻訳できませんでした: {error}"

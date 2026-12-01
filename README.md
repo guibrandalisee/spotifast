@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/images/logo.svg" alt="Spotifast logo" width="88" height="88">
+  <img src="docs/assets/images/logo.svg" alt="Spotify logo used as this personal fork's app icon" width="88" height="88">
 </p>
 
 <h1 align="center">Spotifast</h1>
@@ -27,6 +27,10 @@ Spotifast is a Spotify client written in Rust with
 **Playback needs Spotify Premium.** Free accounts can browse and search, but
 cannot play music through Spotifast.
 
+Artwork stays cached on disk. Images leaving the visible interface are released
+from memory and loaded from disk when needed again, including covers, artist
+photos and softened previews. The lyrics backdrop is released when no longer shown.
+
 Local Play/Pause controls keep the requested state while a song loads and send
 explicit play or pause commands, including for downloaded audio.
 
@@ -40,7 +44,9 @@ sign-in uses Spotify's streaming browser approval.
 
 Spotify can still rate limit these services. The native Recent view imports the
 last track of each recently played context, rather than the Web API's last fifty
-individual plays. Local history continues to accumulate playback events. Native
+individual plays. Local history continues to accumulate playback events. In this fork a
+Your stats page (account menu, Home) summarises listening by week, month, year and
+all time from a local tally in `stats.json`, which is never sent anywhere. Native
 radio recommendations use the first supplied track or artist seed. Internal
 query definitions can change and require a client update. See
 [How it connects](docs/_reference/how-it-connects.md).
@@ -48,6 +54,13 @@ query definitions can change and require a client update. See
 Artist pages show Spotify's total stream counts beside Popular songs when the
 native catalogue supplies them. The count column appears in wider song lists;
 missing counts stay blank. These counts reuse the existing artist overview request.
+Album pages add the same stream column, show the record label beside the release
+date, and offer a "More by" shelf of the artist's other releases, all from the
+existing album request.
+Artist pages also show monthly listeners, the wide header image, the artist's
+pick, "Appears on", "Discovered on" and "Featuring" shelves, genres, and an About
+section with the biography. All of it comes from the same overview request, and
+any part Spotify omits is hidden.
 
 Local playback prepares the selected song while its playlist resolves and uses
 the existing streaming buffers. The local log records playback startup timing
@@ -60,6 +73,25 @@ When no Spotify Connect devices are online, the device menu shows an empty
 list instead of a response error, including during offline playback.
 Remote playback progress and timed lyrics use Spotify's clock, so an incorrect
 computer clock does not shift the displayed position.
+Lyrics requests retry temporary service failures up to twice. If the service
+stays unavailable, previously saved lyrics can be shown even after their
+30-day freshness period. Without saved lyrics, the panel explains that the
+service is temporarily unavailable and offers a manual retry.
+
+On Windows, Settings > Playback > Open Spotify links in Spotifast makes
+`spotify:` links open in this copy of Spotifast, also when it runs from a zip
+or a local build. The official Spotify app takes those links back each time it
+starts, so with the setting on Spotifast checks at every launch and registers
+itself again for the current user only. A link clicked while Spotifast runs
+opens its page in the running window. `https://open.spotify.com` links still
+open in the browser; the page's button that opens the app then hands them over,
+and `spotifast <link>` opens a copied address directly.
+
+Lyrics translation (personal fork) shows each line in the interface language
+under the original. It is off by default: turn it on with the globe button in
+the lyrics header or in Settings, under Lyrics translation, and add your own
+DeepL API key there (a free key from deepl.com works). The key stays in the
+system credential store and only the lyrics lines are sent to DeepL.
 
 Library sidebar rows are reused between repaints. Renames, permissions, folders,
 pins, search, ordering and language changes rebuild the prepared rows immediately.
@@ -73,8 +105,10 @@ up to 4 MiB per list, playlist and album page caches target 24 MiB each, and
 prepared tables target 16 MiB. The visible table/page, playing context and pending
 playlist edits stay protected. Returning to discarded data can require a new read;
 these budgets do not cap the whole app's RAM.
-Cold queue metadata is read in batches of at most three under the global request
-limit. Duplicate songs share a read without changing their queue positions.
+Cold queue metadata uses a collective native request for up to 100 songs or
+episodes at a time, instead of a separate request per item. Reopening or reordering
+the same set reuses cached details while reading the live queue order again.
+Duplicate songs share metadata without changing their queue positions.
 The native metadata cache removes expired or least recently used entries instead
 of flushing at capacity, with limits of 500 entries and an estimated 32 MiB.
 Simultaneous catalogue reads with identical operation variables share their
@@ -88,7 +122,9 @@ playback is connected. It shows completed songs and the total while downloading.
 Green download arrows beside songs mark locally available audio. A green playlist
 button and **Available offline** label indicate a completed download; the library
 also marks complete playlists. Click the completed button for **Play offline** or
-**Remove download**. Downloaded playlists can also be opened from the saved library
+**Remove download**. When a downloaded playlist changes on Spotify, songs added
+to it are downloaded on their own while local playback is connected; songs
+already saved are kept. Downloaded playlists can also be opened from the saved library
 after restarting without internet. Pause, seek, next, previous, shuffle, repeat,
 volume, the equalizer and visualizers use local playback. **Remove download**
 removes that playlist's audio and protected keys.
@@ -134,6 +170,7 @@ After a successful sign-in, Spotifast keeps the playlist library and visited
 playlist songs for read-only browsing when it starts without a connection. It
 keeps trying to reconnect and refreshes the library when Spotify responds.
 Offline audio playback is available for playlists explicitly downloaded in this fork.
+A song's right-click menu has a Song info dialog with its release, label, rights, streams, ISRC, URI and, for the song playing here, its offline file size, format and normalisation.
 
 Spotifast respects Spotify's full rate-limit wait and resumes with one request
 before releasing waiting work. A [personal Spotify app](docs/_guide/make-it-even-faster.md)
@@ -146,6 +183,11 @@ song. With Shuffle off it starts at the first saved song; selecting a song
 directly always starts there.
 Repeat, playlist and library text filters, the open queue or lyrics
 panel, and Back/Forward navigation are remembered between launches.
+
+The **Now playing view** (player bar button or `N`) opens a right-hand panel with
+the large cover, the artist's biography and monthly listeners, upcoming concerts
+and the next song in the queue. It shares the lyrics' column, so opening one
+closes the other; the queue still docks under it.
 The last song's details and position are also saved so it appears paused in
 the player bar immediately on reopening, before the network responds.
 

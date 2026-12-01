@@ -36,10 +36,15 @@ or changing the computer clock. A playing response without usable server or
 position timestamps fails explicitly and leaves the previous snapshot in place
 until a later poll succeeds, subject to the normal playback freshness limit.
 
-Queue metadata reads use ordered batches of at most three requests under the
-existing global limit. Repeated songs share one metadata read per snapshot,
-while their repeated positions remain in the shown queue. An error stops
-later batches. Queue writes retain their serial ordering.
+Queue metadata uses the existing native extended-metadata endpoint, with up to
+100 distinct tracks or episodes in each request under the global request limit.
+This replaces the per-song catalogue requests that delayed opening a cold queue.
+Metadata batches share the bounded five-minute cache and in-flight reads;
+reordering the same set reuses its details. The live Connect queue and its order
+are always read again, and repeated songs keep their repeated positions.
+An error stops later batches and failed metadata is not cached. Queue writes
+retain their serial ordering. Debug logs record the entity count and metadata
+loading time, without credentials or song identifiers.
 
 The native metadata cache discards expired entries, then the least recently used
 entries, up to 500 entries and an estimated 32 MiB. Capacity eviction keeps the
@@ -151,6 +156,21 @@ current-track pickup.
   carries the Spotify artwork URL for the desktop to resolve and asks for
   nothing extra.
 - Lyrics, in the cache directory, for a month.
+  Temporary LRCLIB connection failures, HTTP 429 and server errors get up to two
+  retries, normally after 2 and 4 seconds. A `Retry-After` interval (seconds or
+  an HTTP date) takes precedence, with at least one second between attempts.
+  If the requested wait exceeds 30 seconds, the request stops instead of
+  retrying early. Failed lookups can use previously saved Spotify or LRCLIB
+  lyrics even after a month, without renewing the old cache's timestamp.
+  Cached "no lyrics" answers are never used as an outage fallback. Without
+  saved words, temporary failures show an availability message and a retry button.
+- Lyrics translations (personal fork), in the same cache directory, for 90
+  days, keyed by the lines and the target language. Translation is off by
+  default (`translate_lyrics` in `settings.json`). When it is on, the lines go
+  to DeepL with the user's own API key, read from the platform credential
+  store under the `deepl-api-key` entry; the key is never written to
+  `settings.json` or logged. Sign-out keeps it. Spotify's lyrics name their
+  language, so a song already in the interface language costs no request.
 - Liked Songs metadata, scoped to the verified account, in the cache directory.
   This behavior is available since 0.8.0.
   Cached pages less than 15 minutes old need no repeat request. Older cached

@@ -314,6 +314,14 @@ msgstr "Guardar como playlist"
 msgid "Clear queue"
 msgstr "Vaciar cola"
 
+#: src/ui/widgets.rs
+msgid "Remove from queue"
+msgstr "Quitar de la cola"
+
+#: src/ui/keys.rs
+msgid "Queue: remove the focused song from Playing next"
+msgstr "Cola: quitar la canción seleccionada de «En cola»"
+
 #: src/ui/queue.rs:241
 msgid "Playing from"
 msgstr "Reproduciendo desde"
@@ -3218,3 +3226,54 @@ msgstr "Disponible sin conexión"
 #~ msgid "Radio comes from playback on this computer. Turn it on in Settings."
 #~ msgstr ""
 #~ "La radio viene de la reproducción en esta computadora. Actívala en Ajustes."
+
+msgid "The lyrics service is temporarily unavailable. Please try again later."
+msgstr "El servicio de letras no está disponible temporalmente. Inténtalo de nuevo más tarde."
+
+msgid "Lyrics translation"
+msgstr "Traducción de letras"
+
+msgid "Translate lyrics"
+msgstr "Traducir letras"
+
+msgid "DeepL API key"
+msgstr "Clave de API de DeepL"
+
+msgid "Show each line in the interface language under the original. Off by default."
+msgstr "Muestra cada línea en el idioma de la interfaz debajo del original. Desactivado de forma predeterminada."
+
+msgid "A free key from deepl.com works. Only the lyrics are sent to DeepL, and the key stays in the system credential store."
+msgstr "Sirve una clave gratuita de deepl.com. Solo se envían las letras a DeepL, y la clave se queda en el almacén de credenciales del sistema."
+
+msgid "Remove key"
+msgstr "Quitar clave"
+
+msgid "The system credential store did not keep the key. It works until Spotifast closes."
+msgstr "El almacén de credenciales del sistema no conservó la clave. Funciona hasta que se cierre Spotifast."
+
+msgid "Key saved."
+msgstr "Clave guardada."
+
+msgid "Save key"
+msgstr "Guardar clave"
+
+msgid "Add a DeepL API key in Settings to translate lyrics."
+msgstr "Añade una clave de API de DeepL en Ajustes para traducir letras."
+
+msgid "Translating…"
+msgstr "Traduciendo…"
+
+msgid "DeepL did not accept the API key. Check it in Settings."
+msgstr "DeepL no aceptó la clave de API. Revísala en Ajustes."
+
+msgid "This month's DeepL translation quota is used up."
+msgstr "Se ha agotado la cuota de traducción de DeepL de este mes."
+
+msgid "DeepL is unavailable right now. Turn translation off and on to try again."
+msgstr "DeepL no está disponible ahora. Desactiva y activa la traducción para volver a intentarlo."
+
+msgid "Hide translation"
+msgstr "Ocultar traducción"
+
+msgid "Couldn't translate the lyrics: {error}"
+msgstr "No se pudieron traducir las letras: {error}"

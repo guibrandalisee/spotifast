@@ -125,6 +125,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             key(Modifiers::NONE, Key::R, Action::CycleRepeat);
             key(Modifiers::NONE, Key::Q, Action::ToggleQueuePanel);
             key(Modifiers::NONE, Key::L, Action::ToggleLyricsPanel);
+            key(Modifiers::NONE, Key::N, Action::ToggleNowPlayingPanel);
             key(Modifiers::NONE, Key::Slash, Action::FocusSearch);
         }
     });
@@ -212,12 +213,17 @@ pub fn shortcuts(locale: Locale) -> Vec<(Cow<'static, str>, Cow<'static, str>)> 
         (keys("R"), gettext(locale, "Cycle repeat")),
         (keys("Q"), gettext(locale, "Show the queue")),
         (keys("L"), gettext(locale, "Show the lyrics")),
+        (keys("N"), gettext(locale, "Show the now playing view")),
         (keys("Esc"), gettext(locale, "Lyrics: leave full screen")),
         (
             keys("Shift+↑  /  Shift+↓"),
             gettext(locale, "Song list: extend or shrink the selection"),
         ),
         (keys("Delete"), gettext(locale, "Remove from this playlist")),
+        (
+            keys("Delete"),
+            gettext(locale, "Queue: remove the focused song from Playing next"),
+        ),
         (
             keys(platform_shortcut("Ctrl+A", "Cmd+A")),
             gettext(locale, "Song list: select all"),

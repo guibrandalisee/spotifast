@@ -57,10 +57,26 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
         let window_controls = super::window_controls_reservation(
             ui.ctx(),
             app.show_queue_panel,
-            app.show_lyrics_panel,
+            app.show_lyrics_panel || app.show_now_playing_panel,
             ui.available_width(),
         );
-        ui.add_space(window_controls.queue_top);
+        panel_body(app, ui, window_controls.queue_top);
+    });
+    let width = response.response.rect.width();
+    if (width - app.settings.queue_width).abs() > 1.0
+        && super::panel_width_chosen(ui.ctx(), "queue-panel", &fit)
+    {
+        app.settings.queue_width = width;
+        app.actions.push(Action::SettingsChanged);
+    }
+}
+
+/// The queue's tabs and rows, alone in a panel or opened up inside the dock
+/// under the lyrics. `window_top` clears the window controls.
+fn panel_body(app: &mut App, ui: &mut egui::Ui, window_top: f32) {
+    let palette = app.palette;
+    {
+        ui.add_space(window_top);
         // Measure buttons first and give the remaining width to the chips.
         // Without `shrink_left`, wrapped chips can overlap the close button.
         let tab = app.queue_tab;
@@ -125,13 +141,164 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
                 QueueTab::Recents => recents_contents(app, ui),
             },
         );
-    });
-    let width = response.response.rect.width();
-    if (width - app.settings.queue_width).abs() > 1.0
-        && super::panel_width_chosen(ui.ctx(), "queue-panel", &fit)
+    }
+}
+
+/// The dock's height when it only shows the next song.
+const DOCK_COLLAPSED: f32 = 116.0;
+const DOCK_RADIUS: u8 = 14;
+/// The lyrics fade out over this height above the dock.
+const DOCK_FADE: f32 = 56.0;
+
+/// The dock's height: `open` is 0 when it shows the next song and 1 when it
+/// holds the whole queue, which takes at most 60% of the panel and always
+/// leaves the lyrics some room.
+pub(super) fn dock_height(available: f32, open: f32) -> f32 {
+    let most = (available * 0.6)
+        .min(available - 140.0)
+        .max(DOCK_COLLAPSED + 80.0);
+    let height = DOCK_COLLAPSED + (most - DOCK_COLLAPSED) * open;
+    height.min(available)
+}
+
+/// Fades whatever is above `dock` into the panel, so the lyrics slide under
+/// it instead of being cut off.
+pub(super) fn dock_fade(ui: &egui::Ui, palette: &crate::theme::Palette, dock: egui::Rect) {
+    let area = egui::Rect::from_min_max(
+        egui::pos2(dock.left(), dock.top() - DOCK_FADE),
+        egui::pos2(dock.right(), dock.top() + DOCK_RADIUS as f32),
+    );
+    let clear = palette.panel.gamma_multiply(0.0);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(area.left_top(), clear);
+    mesh.colored_vertex(area.right_top(), clear);
+    mesh.colored_vertex(area.right_bottom(), palette.panel);
+    mesh.colored_vertex(area.left_bottom(), palette.panel);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().add(egui::Shape::mesh(mesh));
+}
+
+/// The queue as a card under the lyrics: the next song while closed, the
+/// whole queue once opened. `toggle` is set when the person clicks the handle
+/// or the header to open or close it.
+pub(super) fn dock(
+    app: &mut App,
+    ctx: &egui::Context,
+    rect: egui::Rect,
+    expanded: bool,
+    toggle: &mut bool,
+) {
+    // The dock is its own layer above the lyrics, so the wheel and the
+    // pointer reach the queue and not the lyrics behind it.
+    egui::Area::new(egui::Id::new("queue-dock-area"))
+        .order(egui::Order::Middle)
+        .fixed_pos(rect.min)
+        .constrain(false)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(rect);
+            ui.set_min_size(rect.size());
+            ui.set_max_size(rect.size());
+            dock_contents(app, ui, rect, expanded, toggle);
+        });
+}
+
+fn dock_contents(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    expanded: bool,
+    toggle: &mut bool,
+) {
+    let palette = app.palette;
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(DOCK_RADIUS),
+        palette.surface,
+        egui::Stroke::new(1.0, palette.outline),
+        egui::StrokeKind::Inside,
+    );
+    let tip = if expanded {
+        gettext(app.locale, "Close")
+    } else {
+        gettext(app.locale, "Queue")
+    };
+    let grab = egui::Rect::from_center_size(
+        egui::pos2(rect.center().x, rect.top() + 10.0),
+        egui::vec2(64.0, 18.0),
+    );
+    let response = ui
+        .interact(grab, ui.id().with("queue-dock-grab"), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip.as_ref());
+    let pill = if response.hovered() {
+        palette.secondary
+    } else {
+        palette.dim
+    };
+    ui.painter().rect_filled(
+        egui::Rect::from_center_size(grab.center(), egui::vec2(32.0, 4.0)),
+        egui::CornerRadius::same(2),
+        pill,
+    );
+    if response.clicked() {
+        *toggle = true;
+    }
+    let inner = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 10.0, rect.top() + 20.0),
+        egui::pos2(rect.right() - 10.0, rect.bottom() - 6.0),
+    );
+    let mut body = ui.new_child(egui::UiBuilder::new().id_salt("queue-dock").max_rect(inner));
+    body.set_clip_rect(inner.intersect(ui.clip_rect()));
+    if expanded {
+        panel_body(app, &mut body, 0.0);
+        return;
+    }
+    let queue_len = app.queue.get().map_or(0, |queue| queue.queue.len());
+    let header = body
+        .horizontal(|ui| {
+            ui.add_space(4.0);
+            theme::text(
+                ui,
+                gettext(
+                    app.locale,
+                    // Translators: Upcoming songs from the current playlist or album, after manually queued songs.
+                    "Next up",
+                ),
+                theme::semibold(13.0),
+                palette.secondary,
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(4.0);
+                theme::icon(ui, Icon::ChevronUp, 16.0, palette.secondary);
+                if queue_len > 0 {
+                    theme::text(
+                        ui,
+                        queue_len.to_string(),
+                        theme::semibold(12.0),
+                        palette.dim,
+                    );
+                }
+            });
+        })
+        .response;
+    if body
+        .interact(header.rect, body.id().with("header"), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
     {
-        app.settings.queue_width = width;
-        app.actions.push(Action::SettingsChanged);
+        *toggle = true;
+    }
+    body.add_space(2.0);
+    if queue_len > 0 {
+        queue_row(app, &mut body, 0, true, 0.0);
+    } else {
+        theme::text(
+            &mut body,
+            gettext(app.locale, "Nothing queued"),
+            theme::regular(13.0),
+            palette.dim,
+        );
     }
 }
 
@@ -275,6 +442,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
                 show_cover: true,
                 show_album: !compact,
                 show_play_count: false,
+                show_release_date: false,
                 added_at: None,
                 added_by: None,
                 show_added_by: false,
@@ -535,6 +703,7 @@ fn recents_contents(app: &mut App, ui: &mut egui::Ui) {
                 show_cover: true,
                 show_album: false,
                 show_play_count: false,
+                show_release_date: false,
                 added_at: entry.played_at.as_deref(),
                 added_by: None,
                 show_added_by: false,
@@ -578,16 +747,19 @@ fn recents_contents(app: &mut App, ui: &mut egui::Ui) {
 /// One row of the queue, numbered and indexed by its place in the whole
 /// queue, whichever section it sits in. `shift` parts rows around the slot
 /// a dragged row would land in, in the "Playing next" section only.
-fn queue_row(app: &mut App, ui: &mut egui::Ui, index: usize, compact: bool, shift: f32) {
-    let Some(item) = app
+pub(super) fn queue_row(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    index: usize,
+    compact: bool,
+    shift: f32,
+) -> Option<egui::Response> {
+    let item = app
         .queue
         .get()
         .and_then(|queue| queue.queue.get(index))
-        .cloned()
-    else {
-        return;
-    };
-    widgets::track_row(
+        .cloned()?;
+    let (response, _) = widgets::track_row_response(
         ui,
         app,
         TrackRow {
@@ -598,6 +770,7 @@ fn queue_row(app: &mut App, ui: &mut egui::Ui, index: usize, compact: bool, shif
             show_cover: true,
             show_album: !compact,
             show_play_count: false,
+            show_release_date: false,
             added_at: None,
             added_by: None,
             show_added_by: false,
@@ -608,4 +781,16 @@ fn queue_row(app: &mut App, ui: &mut egui::Ui, index: usize, compact: bool, shif
             picked_songs: &[],
         },
     );
+    // Delete removes a focused song the user queued, the same as the row's
+    // "Remove from queue" menu item.
+    if response.has_focus()
+        && app.can_remove_from_queue(index)
+        && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
+    {
+        app.actions.push(Action::RemoveFromQueue {
+            index,
+            uri: item.uri().to_string(),
+        });
+    }
+    Some(response)
 }

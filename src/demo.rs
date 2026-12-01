@@ -10,10 +10,10 @@ use std::time::Instant;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::api::models::{
-    Album, Artist, ArtistRef, Context, Copyright, Device, Episode, Followers, Image, Owner,
-    Page as ApiPage, PlayHistory, PlayableItem, PlaybackState, Playlist, PlaylistItem, Queue,
-    ResumePoint, SavedAlbum, SavedEpisode, SavedShow, SavedTrack, SearchResults, Show, Track,
-    TrackCount, User,
+    Album, Artist, ArtistPick, ArtistRef, Context, Copyright, Device, Episode, Followers, Image,
+    Owner, Page as ApiPage, PlayHistory, PlayableItem, PlaybackState, Playlist, PlaylistItem,
+    Queue, ResumePoint, SavedAlbum, SavedEpisode, SavedShow, SavedTrack, SearchResults, Show,
+    Track, TrackCount, User,
 };
 use crate::app::{App, RemoteSnapshot};
 use crate::backend::AuthStatus;
@@ -296,6 +296,19 @@ pub fn populate(app: &mut App) {
     for (index, track) in tracks.iter().enumerate() {
         app.saved.insert(track.uri.clone(), index % 3 == 0);
     }
+    // Listening statistics: a few weeks of plays, favouring the first songs.
+    let today = jiff::Zoned::now().date();
+    for day in 0..60_i64 {
+        let Ok(date) = today.checked_sub(jiff::Span::new().days(day)) else {
+            continue;
+        };
+        for play in 0..(day % 4 + 1) {
+            let pick = ((day * 7 + play * 3) % 12) as usize;
+            let hour = (8 + (day * 5 + play * 7) % 14) as u8;
+            app.plays
+                .seed_stats(&tracks[pick % 6 + pick / 6], date, hour);
+        }
+    }
 
     // Playlist page.
     let mut playlist_page = PlaylistPage {
@@ -353,19 +366,61 @@ pub fn populate(app: &mut App) {
     app.playlist_pages.insert("pl0".into(), discover_page);
 
     // Album page.
+    let mut demo_album = album(0);
+    *demo_album.more_by_artist = (1..5).map(album).collect();
     let mut album_page = AlbumPage {
-        album: Loadable::Loaded(album(0)),
+        album: Loadable::Loaded(demo_album),
         ..AlbumPage::default()
     };
-    album_page
-        .tracks
-        .absorb(0, page(tracks.iter().take(12).cloned().collect()));
+    album_page.tracks.absorb(
+        0,
+        page(
+            tracks
+                .iter()
+                .take(12)
+                .cloned()
+                .enumerate()
+                .map(|(index, mut track)| {
+                    track.play_count = Some(48_210_377 - index as u64 * 3_907_121);
+                    track
+                })
+                .collect(),
+        ),
+    );
     app.album_pages.insert("alb0".into(), album_page);
     app.saved.insert("spotify:album:alb0".into(), true);
 
     // Artist page.
     let mut artist_page = ArtistPage {
-        artist: Loadable::Loaded(artist(0)),
+        artist: Loadable::Loaded(Artist {
+            monthly_listeners: Some(4_812_377),
+            world_rank: Some(312),
+            biography: Some(
+                "A producer and multi-instrumentalist whose records blend downtempo, jazz and \
+                 electronic textures. Over a dozen years of albums, remixes and live shows, the \
+                 sound has grown from late-night bedroom beats into a full band built around \
+                 strings, brass and hand-played percussion. Each record is assembled from \
+                 field recordings and long studio sessions, then taken on the road for \
+                 sold-out tours across four continents."
+                    .into(),
+            ),
+            header_images: vec![Image {
+                url: "https://picsum.photos/seed/spotifast-header/1600/600".into(),
+                width: Some(1600),
+                height: Some(600),
+            }],
+            pick: Some(ArtistPick {
+                uri: "spotify:album:alb1".into(),
+                title: ALBUMS[1].0.into(),
+                subtitle: "Album".into(),
+                comment: Some("The record I am proudest of. Thank you for listening.".into()),
+                images: image(201),
+            }),
+            appears_on: (2..8).map(album).collect(),
+            discovered_on: (0..6).map(playlist).collect(),
+            featuring: (3..8).map(playlist).collect(),
+            ..artist(0)
+        }),
         top_tracks: Loadable::Loaded(
             tracks
                 .iter()
@@ -660,7 +715,31 @@ fn sample_lyrics() -> crate::lyrics::Lyrics {
             .collect(),
         synced: true,
         instrumental: false,
+        language: None,
     }
+}
+
+/// `sample_lyrics` line by line, as a translation would show them.
+#[cfg(feature = "demo")]
+fn sample_translation() -> Vec<String> {
+    [
+        "Postes piscando pela estrada do rio",
+        "Cada janela guardando a noite de alguém",
+        "Deixo o rádio baixo para você dormir",
+        "Contando marcos de milha como um rosário",
+        "Saímos da cidade com meio tanque",
+        "E um mapa que só mostra o caminho de volta",
+        "Mas a noite é larga e a estrada é longa",
+        "E não há lugar onde eu preferiria estar",
+        "Café esfriando no porta-copos",
+        "Sua mão adormecida no câmbio",
+        "Em algum lugar depois da divisa do condado",
+        "As estrelas saem para nos guiar",
+        "Ainda a noite é larga e a estrada é longa",
+        "E não há lugar onde eu preferiria estar",
+    ]
+    .map(str::to_string)
+    .to_vec()
 }
 
 /// Applies `--demo-page` and `--demo-show`.
@@ -921,6 +1000,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
             | "lyrics-loading"
             | "lyrics-error"
             | "lyrics-instrumental"
+            | "lyrics-translated"
             | "lyrics-no-playback" => {
                 app.show_lyrics_panel = true;
                 app.lyrics_uri = app.now_playing().map(|now| now.uri);
@@ -937,6 +1017,9 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 };
                 if surface == "lyrics-no-playback" {
                     app.remote = None;
+                }
+                if surface == "lyrics-translated" {
+                    app.show_lyrics_translation(sample_translation());
                 }
             }
             "devices" => app.show_devices = true,
@@ -1132,6 +1215,14 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                         ascending: false,
                     },
                 );
+            }
+            // The queue docked under the lyrics.
+            "lyrics-queue" => {
+                app.lyrics_uri = app.now_playing().map(|now| now.uri);
+                app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
+                app.lyrics_following = true;
+                app.show_lyrics_panel = true;
+                app.show_queue_panel = true;
             }
             "lyrics" | "lyrics-fullscreen" => {
                 app.lyrics_uri = app.now_playing().map(|now| now.uri);
@@ -3341,6 +3432,7 @@ mod tests {
                                 show_cover: false,
                                 show_album: false,
                                 show_play_count: false,
+                                show_release_date: false,
                                 added_at: None,
                                 added_by: None,
                                 show_added_by: false,
@@ -3447,6 +3539,7 @@ mod tests {
                                     show_cover: false,
                                     show_album: false,
                                     show_play_count: false,
+                                    show_release_date: false,
                                     added_at: None,
                                     added_by: None,
                                     show_added_by: false,
@@ -3568,6 +3661,7 @@ mod tests {
                                 show_cover: false,
                                 show_album: false,
                                 show_play_count: false,
+                                show_release_date: false,
                                 added_at: None,
                                 added_by: None,
                                 show_added_by: false,
@@ -4357,6 +4451,7 @@ mod tests {
                         show_cover: false,
                         show_album: false,
                         show_play_count: false,
+                        show_release_date: false,
                         added_at: Some("2026-01-01T00:00:00Z"),
                         added_by: None,
                         show_added_by: false,
@@ -4454,7 +4549,50 @@ mod tests {
         let track = &mut app.album_pages.get_mut("alb0").unwrap().tracks.items[0];
         track.play_count = Some(1_234_567_890);
         let painted = view_frame(&ctx, &mut app, vec![], album);
-        assert!(!painted.iter().any(|(label, _)| label == "1,234,567,890"));
+        assert!(painted.iter().any(|(label, _)| label == "1,234,567,890"));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn album_page_shows_streams_label_and_more_by_artist() {
+        fn album(app: &mut App, ui: &mut egui::Ui) {
+            crate::ui::collection::album(app, ui, "alb0");
+        }
+        let (ctx, mut app) = accessible_app("album-streams-label-more");
+        view_frame(&ctx, &mut app, vec![], album);
+        let painted = view_frame(&ctx, &mut app, vec![], album);
+        let has = |painted: &[(String, egui::Rect)], text: &str| {
+            painted.iter().any(|(label, _)| label == text)
+        };
+        assert!(has(&painted, "48,210,377"), "first song streams");
+        assert!(has(&painted, "STREAMS"));
+        assert!(
+            painted
+                .iter()
+                .any(|(label, _)| label.ends_with(" · Ninja Tune")),
+            "label on the date line"
+        );
+        let Loadable::Loaded(demo_album) = &app.album_pages["alb0"].album else {
+            panic!("missing album")
+        };
+        let shelf = format!("More by {}", demo_album.artists[0].name);
+        assert!(painted.iter().any(|(label, _)| label.contains(&shelf)));
+        // Narrow lists drop the count column, and an empty shelf is hidden.
+        let narrow = view_frame_size(&ctx, &mut app, vec![], album, 480.0);
+        assert!(!has(&narrow, "48,210,377"));
+        let Loadable::Loaded(demo_album) = &mut app.album_pages.get_mut("alb0").unwrap().album
+        else {
+            panic!("missing album")
+        };
+        demo_album.more_by_artist.clear();
+        demo_album.label = None;
+        let painted = view_frame(&ctx, &mut app, vec![], album);
+        assert!(
+            !painted
+                .iter()
+                .any(|(label, _)| label.starts_with("More by"))
+        );
+        assert!(!painted.iter().any(|(label, _)| label.contains("Ninja Tune ·") || label.ends_with("· Ninja Tune")));
         app.backend.shutdown();
     }
 
@@ -6005,7 +6143,9 @@ mod tests {
             app.show_queue_panel = queue;
             app.show_lyrics_panel = lyrics;
             let placed = drawn(&mut app);
-            if queue {
+            // With the lyrics open the queue is a dock that shows its tabs
+            // only once opened.
+            if queue && !lyrics {
                 assert_same_row(&placed, "Queue", "Recent");
             }
             if lyrics {
@@ -6370,6 +6510,7 @@ mod tests {
         let pages = [
             Page::Home,
             Page::TopSongs,
+            Page::Stats,
             Page::Search,
             Page::LikedSongs,
             Page::Albums,
@@ -8381,6 +8522,7 @@ mod tests {
                                 show_cover: true,
                                 show_added: false,
                                 show_added_by: false,
+                                show_play_count: false,
                                 page: Page::Playlist("pl1".into()),
                                 loading: false,
                                 error: None,

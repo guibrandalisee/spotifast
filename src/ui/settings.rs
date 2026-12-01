@@ -341,6 +341,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let apply_playback = gettext(locale, "Apply and restart playback");
     let apply_playback_note = gettext(locale, "Restart local playback to apply these settings.");
     let download_updates = gettext(locale, "Download updates automatically");
+    let open_spotify_links = gettext(locale, "Open Spotify links in Spotifast");
     let playback_rows = [
         RowText::new(
             // Translators: {status} is a playback state such as Ready or Not set up.
@@ -422,6 +423,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ),
         )
         .when(cfg!(target_os = "macos")),
+        RowText::new(
+            open_spotify_links.clone(),
+            gettext(
+                locale,
+                "Spotify links (spotify:) open here instead of the Spotify app. Web links still open in the browser.",
+            ),
+        )
+        .when(app.windows_controls_visible()),
     ];
     if section_matches(&needle, &playback, &playback_rows) {
         any_visible = true;
@@ -571,6 +580,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     changed = true;
                 }
             });
+            if app.windows_controls_visible() {
+                filtered_row(ui, &palette, &needle, &playback, &playback_rows[15], |ui| {
+                    let mut open = app.settings.open_spotify_links;
+                    if widgets::switch(ui, &palette, &open_spotify_links, &mut open).changed() {
+                        app.actions.push(Action::SetOpenSpotifyLinks(open));
+                    }
+                });
+            }
             filtered_row(ui, &palette, &needle, &playback, &playback_rows[7], |ui| {
                 if widgets::switch(
                     ui,
@@ -1090,6 +1107,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         });
     }
+
+    lyrics_translation_section(app, ui, &needle, &mut any_visible);
 
     let proxy = gettext(locale, "Proxy");
     let proxy_rows = [RowText::new(
@@ -1857,6 +1876,101 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 }
 
 /// A band's frequency the short way: 60, 170, 1K, 16K.
+/// Lyrics translation: the switch, and the DeepL API key it needs. The key
+/// goes to the credential store, never to the settings file.
+fn lyrics_translation_section(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    needle: &str,
+    any_visible: &mut bool,
+) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let title = gettext(locale, "Lyrics translation");
+    let switch_label = gettext(locale, "Translate lyrics");
+    let key_label = gettext(locale, "DeepL API key");
+    let rows = [
+        RowText::new(
+            switch_label.clone(),
+            gettext(
+                locale,
+                "Show each line in the interface language under the original. Off by default.",
+            ),
+        ),
+        RowText::new(
+            key_label.clone(),
+            gettext(
+                locale,
+                "A free key from deepl.com works. Only the lyrics are sent to DeepL, and the key stays in the system credential store.",
+            ),
+        ),
+    ];
+    if !section_matches(needle, &title, &rows) {
+        return;
+    }
+    *any_visible = true;
+    ui.push_id("lyrics-translation-settings", |ui| {
+        section(ui, &palette, &title, |ui| {
+            filtered_row(ui, &palette, needle, &title, &rows[0], |ui| {
+                let mut on = app.settings.translate_lyrics;
+                if widgets::switch(ui, &palette, &switch_label, &mut on).changed() {
+                    app.actions.push(Action::ToggleLyricsTranslation);
+                }
+            });
+            if !rows[1].matches(needle, &title) {
+                return;
+            }
+            let saved = app.translation_key_saved == Some(true);
+            widgets::setting_row(ui, &palette, &rows[1].title, &rows[1].description, |ui| {
+                if saved
+                    && theme::soft_button(ui, &palette, None, &gettext(locale, "Remove key"), false)
+                        .clicked()
+                {
+                    app.actions.push(Action::ForgetTranslationKey);
+                }
+            });
+            ui.add_space(6.0);
+            match app.translation_key_saved {
+                Some(true) => {
+                    let status = if app.translation_key_unsaved {
+                        gettext(
+                            locale,
+                            "The system credential store did not keep the key. It works until Spotifast closes.",
+                        )
+                    } else {
+                        gettext(locale, "Key saved.")
+                    };
+                    theme::subtle(ui, &palette, &status);
+                }
+                Some(false) => {
+                    widgets::labeled_field(
+                        ui,
+                        &palette,
+                        locale,
+                        &key_label,
+                        &mut app.translation_key_draft,
+                        &key_label,
+                        true,
+                    );
+                    ui.add_space(8.0);
+                    let ready = !app.translation_key_draft.trim().is_empty();
+                    ui.add_enabled_ui(ready, |ui| {
+                        if theme::pill_button(ui, &palette, &gettext(locale, "Save key"), true)
+                            .clicked()
+                        {
+                            app.actions.push(Action::SaveTranslationKey);
+                        }
+                    });
+                }
+                None => {
+                    theme::subtle(ui, &palette, &gettext(locale, "Loading…"));
+                }
+            }
+            ui.add_space(4.0);
+        });
+    });
+}
+
 /// The interface language: System first, then each language by its own name,
 /// so a reader can find theirs whatever language the app is showing.
 fn language_picker(app: &mut App, ui: &mut egui::Ui) {

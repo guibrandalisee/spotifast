@@ -2,10 +2,12 @@
 
 use egui::{Align, CornerRadius, Frame, Layout, Margin, Stroke};
 
+use crate::api::models::{Album, Track};
 use crate::app::App;
 use crate::i18n::{Locale, gettext, ngettext};
-use crate::model::{Action, Dialog};
-use crate::theme;
+use crate::model::{Action, Dialog, Loadable, Page};
+use crate::theme::{self, Icon};
+use crate::util;
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(dialog) = app.dialog.clone() else {
@@ -186,6 +188,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         }
                     });
                 }
+                Dialog::SongInfo { track, offline_size } => {
+                    song_info(app, ui, &track, offline_size.as_deref());
+                }
                 Dialog::PremiumNeeded => {
                     theme::text(
                         ui,
@@ -218,6 +223,321 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if response.should_close() {
         app.actions.push(Action::CloseDialog);
     }
+}
+
+/// Everything `info_rows` needs, gathered from application state so the
+/// row builder stays a pure function.
+pub struct SongInfoInput<'a> {
+    pub locale: Locale,
+    pub track: &'a Track,
+    /// The track's album page when it is cached: it carries the label and
+    /// copyright lines that a song's own album stub lacks.
+    pub album: Option<&'a Album>,
+    /// `None` when the song is not downloaded; `Some(None)` while the file
+    /// size is still being read.
+    pub offline: Option<Option<u64>>,
+    pub playing_here: bool,
+    pub playing_offline: bool,
+    pub bitrate_kbps: u16,
+    pub normalisation: bool,
+}
+
+/// Labelled rows of the dialog. A row whose value is unknown is absent.
+#[derive(Debug, Default, PartialEq)]
+pub struct SongInfoRows {
+    pub details: Vec<(String, String)>,
+    pub technical: Vec<(String, String)>,
+}
+
+pub fn info_rows(input: &SongInfoInput) -> SongInfoRows {
+    let locale = input.locale;
+    let tr = |text: &'static str| gettext(locale, text).into_owned();
+    let track = input.track;
+    let mut details: Vec<(String, String)> = Vec::new();
+    let mut push = |label: &'static str, value: String| {
+        if !value.trim().is_empty() {
+            details.push((gettext(locale, label).into_owned(), value));
+        }
+    };
+    let own = track.album.as_ref();
+    let date = input
+        .album
+        .and_then(|album| album.release_date.as_deref())
+        .or_else(|| own.and_then(|album| album.release_date.as_deref()))
+        .filter(|date| !date.is_empty());
+    if let Some(date) = date {
+        push("Released", util::format_date(locale, date));
+    }
+    let label = input
+        .album
+        .and_then(|album| album.label.as_deref())
+        .or_else(|| own.and_then(|album| album.label.as_deref()))
+        .filter(|label| !label.is_empty());
+    if let Some(label) = label {
+        push("Label", label.to_string());
+    }
+    let copyrights = input
+        .album
+        .map(|album| album.copyrights.as_slice())
+        .filter(|list| !list.is_empty())
+        .or_else(|| own.map(|album| album.copyrights.as_slice()))
+        .unwrap_or_default();
+    let mut credits: Vec<String> = Vec::new();
+    for copyright in copyrights {
+        let core = copyright
+            .text
+            .trim_start_matches(['©', '℗'])
+            .trim_start_matches("(C)")
+            .trim_start_matches("(P)")
+            .trim();
+        if core.is_empty() {
+            continue;
+        }
+        let mark = if copyright.kind == "P" { "℗" } else { "©" };
+        let line = format!("{mark} {core}");
+        if !credits.contains(&line) {
+            credits.push(line);
+        }
+    }
+    if !credits.is_empty() {
+        push("Rights", credits.join("\n"));
+    }
+    match (track.disc_number, track.track_number) {
+        (Some(disc), Some(number)) if disc > 0 && number > 0 => push(
+            "Position",
+            tr("Disc {disc}, track {track}")
+                .replace("{disc}", &disc.to_string())
+                .replace("{track}", &number.to_string()),
+        ),
+        (_, Some(number)) if number > 0 => push(
+            "Position",
+            tr("Track {track}").replace("{track}", &number.to_string()),
+        ),
+        _ => {}
+    }
+    if track.duration_ms > 0 {
+        push("Duration", util::format_duration_ms(track.duration_ms));
+    }
+    if let Some(count) = track.play_count.filter(|count| *count > 0) {
+        push("Streams", util::format_count(count));
+    }
+    if track.explicit {
+        push("Explicit", tr("Yes"));
+    }
+    if let Some(isrc) = track.external_ids.isrc.as_deref() {
+        push("ISRC", isrc.to_string());
+    }
+
+    let mut technical: Vec<(String, String)> = Vec::new();
+    match input.offline {
+        Some(Some(bytes)) => technical.push((
+            tr("Offline"),
+            tr("Downloaded ({size} MB)")
+                .replace("{size}", &format!("{:.1}", bytes as f64 / 1_048_576.0)),
+        )),
+        Some(None) => technical.push((tr("Offline"), tr("Downloaded"))),
+        None => technical.push((tr("Offline"), tr("Not downloaded"))),
+    }
+    if input.playing_here {
+        technical.push((
+            tr("Source"),
+            if input.playing_offline {
+                tr("Offline download")
+            } else {
+                tr("Streaming")
+            },
+        ));
+        technical.push((
+            tr("Format"),
+            if input.playing_offline {
+                "Ogg Vorbis".to_string()
+            } else {
+                format!("Ogg Vorbis, {} kbps", input.bitrate_kbps)
+            },
+        ));
+        technical.push((
+            tr("Normalisation"),
+            if input.normalisation {
+                tr("On")
+            } else {
+                tr("Off")
+            },
+        ));
+    }
+    SongInfoRows { details, technical }
+}
+
+fn song_info(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    track: &Track,
+    offline_size: Option<&std::sync::OnceLock<Option<u64>>>,
+) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let rows = {
+        let album = track
+            .album
+            .as_ref()
+            .and_then(|album| app.album_pages.get(&album.id))
+            .and_then(|page| match &page.album {
+                Loadable::Loaded(album) => Some(album),
+                _ => None,
+            });
+        let playing_here = app.current_track_uri().as_deref() == Some(track.uri.as_str())
+            && matches!(app.target(), crate::app::Target::Local);
+        info_rows(&SongInfoInput {
+            locale,
+            track,
+            album,
+            offline: offline_size.map(|slot| slot.get().copied().flatten()),
+            playing_here,
+            playing_offline: app.offline_playing,
+            bitrate_kbps: app.settings.bitrate,
+            normalisation: app.settings.normalisation,
+        })
+    };
+    if offline_size.is_some_and(|slot| slot.get().is_none()) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    ui.horizontal_top(|ui| {
+        super::widgets::cover(ui, &palette, track.image(160), 72.0, 6.0, Icon::Music);
+        ui.add_space(4.0);
+        ui.vertical(|ui| {
+            theme::text(ui, track.name.clone(), theme::bold(18.0), palette.text);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let count = track.artists.len();
+                for (index, artist) in track.artists.iter().enumerate() {
+                    let id = artist.id.clone().filter(|id| !id.is_empty());
+                    if let Some(id) = id {
+                        if theme::link(
+                            ui,
+                            artist.name.clone(),
+                            theme::regular(13.5),
+                            palette.secondary,
+                        )
+                        .clicked()
+                        {
+                            app.actions.push(Action::CloseDialog);
+                            app.actions.push(Action::Open(Page::Artist(id)));
+                        }
+                    } else {
+                        theme::text(
+                            ui,
+                            artist.name.clone(),
+                            theme::regular(13.5),
+                            palette.secondary,
+                        );
+                    }
+                    if index + 1 < count {
+                        theme::text(ui, ", ", theme::regular(13.5), palette.secondary);
+                    }
+                }
+            });
+            if let Some(album) = track.album.as_ref().filter(|album| !album.name.is_empty()) {
+                if album.id.is_empty() {
+                    theme::text(ui, album.name.clone(), theme::regular(13.0), palette.dim);
+                } else if theme::link(ui, album.name.clone(), theme::regular(13.0), palette.dim)
+                    .clicked()
+                {
+                    app.actions.push(Action::CloseDialog);
+                    app.actions
+                        .push(Action::Open(Page::Album(album.id.clone())));
+                }
+            }
+        });
+    });
+    ui.add_space(14.0);
+    let room = ui.ctx().content_rect().height() - 260.0;
+    egui::ScrollArea::vertical()
+        .max_height(room.max(120.0))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            let value_row = |ui: &mut egui::Ui, label: &str, value: &str| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(label)
+                            .font(theme::semibold(13.0))
+                            .color(palette.text),
+                    )
+                    .selectable(false),
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(value)
+                            .font(theme::regular(13.0))
+                            .color(palette.secondary),
+                    )
+                    .wrap(),
+                );
+                ui.end_row();
+            };
+            egui::Grid::new("song_info_details")
+                .num_columns(2)
+                .min_col_width(110.0)
+                .spacing([16.0, 8.0])
+                .show(ui, |ui| {
+                    for (label, value) in &rows.details {
+                        value_row(ui, label, value);
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(gettext(locale, "Spotify URI"))
+                                .font(theme::semibold(13.0))
+                                .color(palette.text),
+                        )
+                        .selectable(false),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&track.uri)
+                                    .font(theme::regular(12.5))
+                                    .color(palette.secondary),
+                            )
+                            .truncate(),
+                        );
+                        if theme::icon_button(
+                            ui,
+                            Icon::Copy,
+                            14.0,
+                            palette.secondary,
+                            palette.text,
+                            &gettext(locale, "Copy"),
+                        )
+                        .clicked()
+                        {
+                            ui.ctx().copy_text(track.uri.clone());
+                        }
+                    });
+                    ui.end_row();
+                });
+            ui.add_space(12.0);
+            theme::text(
+                ui,
+                gettext(locale, "Playback"),
+                theme::bold(14.0),
+                palette.text,
+            );
+            ui.add_space(6.0);
+            egui::Grid::new("song_info_technical")
+                .num_columns(2)
+                .min_col_width(110.0)
+                .spacing([16.0, 8.0])
+                .show(ui, |ui| {
+                    for (label, value) in &rows.technical {
+                        value_row(ui, label, value);
+                    }
+                });
+        });
+    ui.add_space(16.0);
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if theme::pill_button(ui, &palette, &gettext(locale, "Done"), true).clicked() {
+            app.actions.push(Action::CloseDialog);
+        }
+    });
 }
 
 fn duplicate_message(
@@ -444,6 +764,7 @@ fn edit_playlist(app: &mut App, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 if let Some(selected) = &cover.selection {
+                    crate::images::mark_visible(ui.ctx(), &selected.uri);
                     ui.ctx()
                         .include_bytes(selected.uri.clone(), selected.jpeg.clone());
                     ui.add(
@@ -452,6 +773,7 @@ fn edit_playlist(app: &mut App, ui: &mut egui::Ui) {
                             .alt_text(gettext(locale, "Selected playlist cover")),
                     );
                 } else if let Some(url) = &existing_image {
+                    crate::images::mark_visible(ui.ctx(), url);
                     ui.add(
                         egui::Image::new(url)
                             .fit_to_exact_size(egui::vec2(72.0, 72.0))
@@ -599,6 +921,78 @@ mod tests {
             name: name.into(),
             ..Default::default()
         })
+    }
+
+    fn input(track: &Track, locale: Locale) -> super::SongInfoInput<'_> {
+        super::SongInfoInput {
+            locale,
+            track,
+            album: None,
+            offline: None,
+            playing_here: false,
+            playing_offline: false,
+            bitrate_kbps: 320,
+            normalisation: false,
+        }
+    }
+
+    #[test]
+    fn info_rows_hide_unknown_fields() {
+        let track = Track {
+            uri: "spotify:track:honey".into(),
+            name: "Honey".into(),
+            ..Default::default()
+        };
+        let rows = super::info_rows(&input(&track, Locale::English));
+        assert!(rows.details.is_empty());
+        assert_eq!(rows.technical.len(), 1);
+        assert_eq!(rows.technical[0].1, "Not downloaded");
+    }
+
+    #[test]
+    fn info_rows_show_known_fields_and_prefer_the_album_page() {
+        let mut track = Track {
+            uri: "spotify:track:honey".into(),
+            name: "Honey".into(),
+            duration_ms: 215_000,
+            explicit: true,
+            disc_number: Some(1),
+            track_number: Some(5),
+            play_count: Some(1_234_567),
+            ..Default::default()
+        };
+        track.external_ids.isrc = Some("USABC1234567".into());
+        let album = crate::api::models::Album {
+            label: Some("Big Label".into()),
+            release_date: Some("2024-01-05".into()),
+            copyrights: vec![crate::api::models::Copyright {
+                text: "2024 Big Label".into(),
+                kind: "P".into(),
+            }],
+            ..Default::default()
+        };
+        let mut wanted = input(&track, Locale::English);
+        wanted.album = Some(&album);
+        wanted.offline = Some(Some(3 * 1_048_576));
+        wanted.playing_here = true;
+        let rows = super::info_rows(&wanted);
+        let find = |label: &str| {
+            rows.details
+                .iter()
+                .chain(rows.technical.iter())
+                .find(|(name, _)| name == label)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(find("Label"), Some("Big Label"));
+        assert_eq!(find("Rights"), Some("\u{2117} 2024 Big Label"));
+        assert_eq!(find("Position"), Some("Disc 1, track 5"));
+        assert_eq!(find("Duration"), Some("3:35"));
+        assert_eq!(find("Streams"), Some("1,234,567"));
+        assert_eq!(find("Explicit"), Some("Yes"));
+        assert_eq!(find("ISRC"), Some("USABC1234567"));
+        assert_eq!(find("Offline"), Some("Downloaded (3.0 MB)"));
+        assert_eq!(find("Format"), Some("Ogg Vorbis, 320 kbps"));
+        assert_eq!(find("Normalisation"), Some("Off"));
     }
 
     #[test]

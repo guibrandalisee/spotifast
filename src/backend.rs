@@ -707,6 +707,15 @@ pub enum Command {
     },
     /// The words of a track, from LRCLIB.
     Lyrics(Box<LyricsRequest>),
+    /// Lyrics lines in the reader's language, through DeepL.
+    TranslateLyrics(Box<crate::translate::Request>),
+    /// Remember the DeepL API key in the credential store; empty forgets it.
+    SetTranslationKey(String),
+    /// Internal: the saved DeepL API key was read at startup.
+    TranslationKeyRestored {
+        lease: CredentialLease,
+        result: Result<crate::credentials::Loaded, crate::credentials::Error>,
+    },
     /// The account's playlist tree, folders and all, from the session.
     Rootlist,
     /// Internal: a rootlist read completed for this signed-in session.
@@ -789,6 +798,9 @@ pub enum Event {
         account: String,
         id: String,
         uris: Vec<String>,
+        /// The playlist revision these songs were downloaded from, so the
+        /// app can bring the download up to date when the playlist changes.
+        snapshot: Option<String>,
     },
     Downloads {
         account: String,
@@ -854,6 +866,19 @@ pub enum Event {
     Lyrics {
         uri: String,
         result: Result<Option<crate::lyrics::Lyrics>, String>,
+    },
+    /// Translated lyrics lines for `uri` in `target`, aligned with the lines
+    /// that were sent; `None` when the words are already in that language.
+    LyricsTranslation {
+        uri: String,
+        target: crate::i18n::Locale,
+        result: Result<Option<Vec<String>>, String>,
+    },
+    /// Whether a DeepL API key is available, and why it could not be kept
+    /// when the credential store refused it (it still works this session).
+    TranslationKey {
+        saved: bool,
+        error: Option<crate::credentials::Error>,
     },
     /// The account's playlist tree, folders and all, and which of its
     /// playlists take songs from this account.
@@ -1378,6 +1403,8 @@ struct Worker {
     playback_grant: Option<Credentials>,
     restore_pending: [bool; 3],
     restoring_proxy: bool,
+    /// The DeepL API key, read from the credential store at startup.
+    translation_key: Option<String>,
     waiting_for_proxy: VecDeque<Command>,
     spotify_restore_started: bool,
     proxy_revision: u64,
@@ -1459,6 +1486,7 @@ impl Worker {
             playback_grant: None,
             restore_pending: [false; 3],
             restoring_proxy: false,
+            translation_key: None,
             waiting_for_proxy: VecDeque::new(),
             spotify_restore_started: false,
             proxy_revision: 0,
@@ -2061,6 +2089,11 @@ impl Worker {
                     });
                 }
                 Command::Lyrics(request) => self.fetch_lyrics(*request),
+                Command::TranslateLyrics(request) => self.translate_lyrics(*request),
+                Command::SetTranslationKey(key) => self.set_translation_key(key),
+                Command::TranslationKeyRestored { lease, result } => {
+                    self.on_translation_key_restored(lease, result);
+                }
                 Command::Rootlist => self.fetch_rootlist(),
                 Command::RootlistFinished { generation, result } => {
                     self.on_rootlist_finished(generation, result);
@@ -2277,6 +2310,14 @@ impl Worker {
     // ---- Web API sign-in --------------------------------------------------
 
     fn restore_session(&mut self) {
+        {
+            let lease = self.credentials.lease(CredentialSlot::Translation);
+            let commands = self.commands.clone();
+            tokio::spawn(async move {
+                let result = lease.load().await;
+                let _ = commands.send(Command::TranslationKeyRestored { lease, result });
+            });
+        }
         self.restoring_proxy = true;
         let lease = self.credentials.lease(CredentialSlot::Proxy);
         let commands = self.commands.clone();
@@ -2399,7 +2440,7 @@ impl Worker {
                     }
                 }
             }
-            None | Some(StoredGrant::Proxy(_)) => {}
+            None | Some(StoredGrant::Proxy(_) | StoredGrant::Translation(_)) => {}
         }
         if native_pending {
             return;
@@ -2765,6 +2806,7 @@ impl Worker {
                             account: account.clone(),
                             id: id.clone(),
                             uris: manifest.available_uris(&dirs),
+                            snapshot: manifest.playlist.snapshot_id.clone(),
                         });
                     }
                 }
@@ -2816,12 +2858,14 @@ impl Worker {
         let progress_events = events.clone();
         let progress_waker = waker.clone();
         let progress_lease = lease.clone();
+        let progress_snapshot = playlist.snapshot_id.clone();
         let progress = Arc::new(move |status, uris| {
             if progress_lease.current() {
                 let _ = progress_events.send(Event::OfflineTracks {
                     account: progress_account.clone(),
                     id: progress_id.clone(),
                     uris,
+                    snapshot: progress_snapshot.clone(),
                 });
                 let _ = progress_events.send(Event::DownloadStatus {
                     account: progress_account.clone(),
@@ -3679,11 +3723,115 @@ impl Worker {
                     Err(error) => Err(error),
                 },
             };
+            let result = result.or_else(|error| {
+                let cached = request.uri.strip_prefix("spotify:track:").and_then(|id| {
+                    crate::lyrics::stale_cached(&cache_dir.join(format!("spotify-{id}.json")))
+                });
+                cached.map(Some).ok_or(error)
+            });
             let _ = events.send(Event::Lyrics {
                 uri: request.uri,
                 result,
             });
             waker.wake();
+        });
+    }
+
+    fn translate_lyrics(&self, request: crate::translate::Request) {
+        let Some(key) = self.translation_key.clone() else {
+            self.emit(Event::LyricsTranslation {
+                uri: request.uri,
+                target: request.target,
+                result: Err(crate::translate::KEY_REJECTED.into()),
+            });
+            return;
+        };
+        let http = self.http.client();
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        let cache_dir = self.dirs.lyrics_cache_dir();
+        tokio::spawn(async move {
+            let result = match http {
+                Ok(http) => crate::translate::translate(&http, &cache_dir, &key, &request)
+                    .await
+                    .map_err(|error| crate::translate::failure_code(&error)),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = &result {
+                log::debug!("lyrics translation unavailable: {error}");
+            }
+            let _ = events.send(Event::LyricsTranslation {
+                uri: request.uri,
+                target: request.target,
+                result,
+            });
+            waker.wake();
+        });
+    }
+
+    /// Keeps the key for this session at once, then in the credential store.
+    fn set_translation_key(&mut self, key: String) {
+        let key = key.trim().to_string();
+        self.credentials.invalidate(CredentialSlot::Translation);
+        if key.is_empty() {
+            self.translation_key = None;
+            let error = self.credentials.revoke(CredentialSlot::Translation).err();
+            self.emit(Event::TranslationKey {
+                saved: false,
+                error,
+            });
+            let deleting = self.credentials.lease(CredentialSlot::Translation).delete();
+            tokio::spawn(async move {
+                if let Err(error) = deleting.await {
+                    log::warn!("couldn't delete the DeepL key: {error}");
+                }
+            });
+            return;
+        }
+        self.translation_key = Some(key.clone());
+        self.emit(Event::TranslationKey {
+            saved: true,
+            error: None,
+        });
+        let lease = self.credentials.lease(CredentialSlot::Translation);
+        let saving = lease.save(StoredGrant::Translation(key));
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::spawn(async move {
+            match saving.await {
+                Ok(()) | Err(crate::credentials::Error::Stale) => {}
+                Err(error) => {
+                    if lease.current() {
+                        let _ = events.send(Event::TranslationKey {
+                            saved: true,
+                            error: Some(error),
+                        });
+                        waker.wake();
+                    }
+                }
+            }
+        });
+    }
+
+    fn on_translation_key_restored(
+        &mut self,
+        lease: CredentialLease,
+        result: Result<crate::credentials::Loaded, crate::credentials::Error>,
+    ) {
+        if !lease.current() {
+            return;
+        }
+        let (key, error) = match result {
+            Ok(loaded) => match loaded.grant {
+                Some(StoredGrant::Translation(key)) => (Some(key), loaded.warning),
+                _ => (None, loaded.warning),
+            },
+            Err(error) => (None, Some(error)),
+        };
+        self.translation_key = key;
+        self.emit(Event::TranslationKey {
+            saved: self.translation_key.is_some(),
+            error,
         });
     }
 

@@ -62,10 +62,6 @@ pub(super) fn hero_images<'a>(
 pub(super) fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
     let palette = app.palette;
     let art = app.backend.art().clone();
-    let softened = hero
-        .images
-        .thumbnail
-        .and_then(|uri| app.softened_covers.texture(ui.ctx(), &art, uri));
     ui.add_space(12.0);
     let cover_size = if ui.available_width() > 720.0 {
         212.0
@@ -80,6 +76,20 @@ pub(super) fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
         if hero.liked {
             super::sidebar::liked_cover(ui, rect, radius);
         } else {
+            let full_ready = ui.is_rect_visible(rect)
+                && hero.images.image.is_some_and(|uri| {
+                    matches!(
+                        egui::Image::new(uri).load_for_size(ui.ctx(), rect.size()),
+                        Ok(egui::load::TexturePoll::Ready { .. })
+                    )
+                });
+            let softened = (!full_ready && ui.is_rect_visible(rect))
+                .then(|| {
+                    hero.images
+                        .thumbnail
+                        .and_then(|uri| app.softened_covers.texture(ui.ctx(), &art, uri))
+                })
+                .flatten();
             widgets::paint_cover_with_thumbnail(
                 ui,
                 &palette,
@@ -555,6 +565,8 @@ pub struct Table<'a> {
     pub show_cover: bool,
     pub show_added: bool,
     pub show_added_by: bool,
+    /// Reserve a column for total streams where tracks carry them (albums).
+    pub show_play_count: bool,
     pub page: Page,
     pub loading: bool,
     pub error: Option<&'a str>,
@@ -758,8 +770,10 @@ pub fn table(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
             &palette,
             app.locale,
             table.show_album,
+            matches!(&table.page, Page::Playlist(_)),
             table.show_added,
             table.show_added_by,
+            table.show_play_count,
             show_cover,
             sort,
         )
@@ -955,7 +969,8 @@ pub fn table(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
                 context: &context,
                 show_cover,
                 show_album: table.show_album,
-                show_play_count: false,
+                show_play_count: table.show_play_count,
+                show_release_date: matches!(&table.page, Page::Playlist(_)),
                 // Rows reserve the column only where the header does.
                 added_at: added_at.as_deref().filter(|_| table.show_added),
                 added_by: added_by.as_deref(),
@@ -1527,6 +1542,7 @@ pub fn top_songs(app: &mut App, ui: &mut egui::Ui) {
             show_cover: true,
             show_added: false,
             show_added_by: false,
+            show_play_count: false,
             page: Page::TopSongs,
             loading: app.home.top_songs_loading,
             error: None,
@@ -1664,6 +1680,7 @@ pub fn playlist(app: &mut App, ui: &mut egui::Ui, id: &str) {
                             .is_some_and(|a| !a.starts_with("1970-01-01"))
                     }),
                     show_added_by: made_together,
+                    show_play_count: false,
                     page: Page::Playlist(id.to_string()),
                     loading: page.items.loading,
                     error: page.items.error.as_deref(),
@@ -1778,6 +1795,7 @@ pub fn album(app: &mut App, ui: &mut egui::Ui, id: &str) {
                     show_cover: false,
                     show_added: false,
                     show_added_by: false,
+                    show_play_count: true,
                     page: Page::Album(id.to_string()),
                     loading: page.tracks.loading,
                     error: page.tracks.error.as_deref(),
@@ -1787,13 +1805,22 @@ pub fn album(app: &mut App, ui: &mut egui::Ui, id: &str) {
                 },
             );
             ui.add_space(24.0);
-            if let Some(date) = &album.release_date {
-                theme::text(
-                    ui,
-                    util::format_date(app.locale, date),
-                    theme::regular(12.5),
-                    palette.secondary,
-                );
+            // The release date and the label share a line, as Spotify has it.
+            let label = album
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|l| !l.is_empty());
+            let date_line = match (&album.release_date, label) {
+                (Some(date), Some(label)) => {
+                    Some(format!("{} · {label}", util::format_date(app.locale, date)))
+                }
+                (Some(date), None) => Some(util::format_date(app.locale, date)),
+                (None, Some(label)) => Some(label.to_string()),
+                (None, None) => None,
+            };
+            if let Some(line) = date_line {
+                theme::text(ui, line, theme::regular(12.5), palette.secondary);
             }
             // Labels file the same line under both kinds of copyright;
             // one line wearing both marks reads better than the line twice.
@@ -1824,6 +1851,7 @@ pub fn album(app: &mut App, ui: &mut egui::Ui, id: &str) {
                     palette.dim,
                 );
             }
+            album_more_by_artist(app, ui, album);
         }
         Loadable::Loading | Loadable::NotLoaded => {
             if let Some(album) = &preview {
@@ -1846,6 +1874,58 @@ pub fn album(app: &mut App, ui: &mut egui::Ui, id: &str) {
         }
     }
     app.album_pages.insert(id.to_string(), page);
+}
+
+/// A shelf of the artist's other releases below the credits. Nothing is
+/// drawn where Spotify sent none.
+fn album_more_by_artist(app: &mut App, ui: &mut egui::Ui, album: &Album) {
+    let Some(artist) = album.artists.first() else {
+        return;
+    };
+    if album.more_by_artist.is_empty() {
+        return;
+    }
+    let palette = app.palette;
+    ui.add_space(24.0);
+    let title = gettext(app.locale, "More by {artist}").replace("{artist}", &artist.name);
+    widgets::shelf(ui, &palette, "album-more-by-artist", &title, |ui| {
+        for other in album.more_by_artist.iter() {
+            let subtitle = format!(
+                "{} • {}",
+                other.year().unwrap_or(""),
+                app.album_kind_label(other)
+            );
+            let playing_here = app.playing_context_uri().as_deref() == Some(other.uri.as_str())
+                && app.believed_playing();
+            let card = widgets::card(
+                ui,
+                app,
+                pick_image(&other.images, 640),
+                &other.name,
+                subtitle.trim_start_matches(" • "),
+                widgets::CardCover::square(playing_here),
+            );
+            if card.play {
+                if playing_here {
+                    app.actions.push(Action::TogglePlay);
+                } else {
+                    app.actions.push(Action::PlayContext {
+                        uri: other.uri.clone(),
+                        offset_uri: None,
+                        offset_index: None,
+                    });
+                }
+            }
+            if card.clicked {
+                app.actions
+                    .push(Action::Open(Page::Album(other.id.clone())));
+            }
+            egui::Popup::context_menu(&card.response)
+                .id(ui.make_persistent_id(("album-more-menu", &other.uri)))
+                .frame(widgets::menu_frame(&palette))
+                .show(|ui| widgets::context_menu_items(ui, app, &other.uri, &other.name, None));
+        }
+    });
 }
 
 fn playlist_loading_hero(app: &mut App, ui: &mut egui::Ui, playlist: &Playlist) {
@@ -2126,6 +2206,7 @@ pub fn liked(app: &mut App, ui: &mut egui::Ui) {
             show_cover: true,
             show_added: true,
             show_added_by: false,
+            show_play_count: false,
             page: Page::LikedSongs,
             loading,
             error: error.as_deref(),
@@ -2421,6 +2502,7 @@ mod tests {
                             show_cover: false,
                             show_added: false,
                             show_added_by: false,
+                            show_play_count: false,
                             page: Page::Playlist("retry".into()),
                             loading: false,
                             error: Some("Offline"),
@@ -2508,6 +2590,7 @@ mod tests {
                     show_cover: false,
                     show_added: false,
                     show_added_by: false,
+                    show_play_count: false,
                     page: Page::Playlist("filtered".into()),
                     loading: false,
                     error: None,
@@ -2623,6 +2706,7 @@ mod tests {
                         tracks: None,
                         copyrights: vec![],
                         external_urls: Default::default(),
+                        more_by_artist: Box::default(),
                     }),
                     popularity: None,
                     play_count: None,
@@ -2899,6 +2983,7 @@ mod tests {
                                 show_cover: true,
                                 show_added: false,
                                 show_added_by: false,
+                                show_play_count: false,
                                 page: Page::Playlist("test".into()),
                                 loading: false,
                                 error: None,

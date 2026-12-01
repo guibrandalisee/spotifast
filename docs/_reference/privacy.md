@@ -23,6 +23,11 @@ current release.
 - **Settings and history.** Settings, window positions, recent plays, the
   last session, skins, themes and MilkDrop presets live in the config
   directory.
+- **Listening statistics.** The Your stats page is built from `stats.json`
+  in the state directory: per day, how many plays and how many minutes each
+  song and artist got, and how many plays began in each hour, for the last 400
+  days. Only plays made in Spotifast count. It is written on this computer,
+  never sent anywhere, and Settings, Clear play history deletes it.
 - **Caches.** Downloaded audio, artwork, lyrics and library metadata live in
   the cache directory and can be deleted at any time.
 - **Log.** `spotifast.log` records errors and diagnostics. It stays on your
@@ -43,6 +48,12 @@ Spotifast connects only to the services below.
 - **LRCLIB.** When the lyrics panel is open and Spotify has no lyrics for the
   song, Spotifast sends its artist, title, album and length to
   [lrclib.net](https://lrclib.net). Nothing identifying you is included.
+- **DeepL (personal fork).** Only when you turn on lyrics translation and save
+  your own DeepL API key in Settings, the shown song's lyrics lines go to
+  DeepL with that key (`api-free.deepl.com` for Free keys, `api.deepl.com`
+  otherwise). No track, artist or account details are sent. DeepL's own
+  [privacy policy](https://www.deepl.com/privacy) applies. Translation is off
+  by default.
 - **GitHub.** Once a day, Spotifast asks GitHub for the latest release. You
   can turn automatic checks off in Settings. Downloading an update, and the
   first opening of MilkDrop, also fetch files from GitHub. No Spotify data is

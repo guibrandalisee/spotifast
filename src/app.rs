@@ -318,6 +318,11 @@ pub struct App {
     pub offline_playlist: Option<PlaylistCache>,
     pub downloads: std::collections::HashMap<String, crate::offline::Status>,
     pub downloaded_tracks: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    /// The playlist revision each download was taken from.
+    download_snapshots: std::collections::HashMap<String, Option<String>>,
+    /// Playlist revisions already brought up to date this run, so a failed
+    /// or mismatched refresh is not retried in a loop.
+    download_refreshes: std::collections::HashSet<(String, Option<String>)>,
     pub offline_playing: bool,
     pub local_device_id: Option<String>,
     /// Ignore the previous local song until a Connect transfer reports its track.
@@ -365,6 +370,10 @@ pub struct App {
     /// When a local reorder or positional insert last landed, used to
     /// reject a fetch whose queued rows still show the pre-move order.
     queue_reorder_pending: Option<Instant>,
+    /// Songs whose queued row was removed one at a time, and when, used to
+    /// reject a fetch that still shows a removed row just after the
+    /// remaining queued rows (the case the reorder check cannot see).
+    queue_removed: Option<(Vec<String>, Instant)>,
     /// What the window's title bar says, as last set.
     window_title: String,
 
@@ -439,6 +448,8 @@ pub struct App {
     uploaded_covers: std::collections::HashMap<String, crate::playlist_cover::PendingCover>,
     pub show_queue_panel: bool,
     pub show_lyrics_panel: bool,
+    /// The Now playing view in the right column. Never open with the lyrics.
+    pub show_now_playing_panel: bool,
     pub lyrics_fullscreen: Option<bool>,
     pub lyrics_fullscreen_seen: bool,
     lyrics_fullscreen_restoring: Option<bool>,
@@ -456,6 +467,17 @@ pub struct App {
     /// the first line), so it moves once per change; `None` until it has
     /// positioned itself at all for this track.
     pub lyrics_line_shown: Option<Option<usize>>,
+    /// The track and language the lyrics translation below was asked for.
+    lyrics_translation_for: Option<(String, crate::i18n::Locale)>,
+    /// Lines in the interface language, aligned with the lyrics' lines;
+    /// `Loaded(None)` when the words are already in that language.
+    pub lyrics_translation: Loadable<Option<Vec<String>>>,
+    /// Whether a DeepL API key is saved; `None` while it is being read.
+    pub translation_key_saved: Option<bool>,
+    /// The credential store refused the key: it works until the app closes.
+    pub translation_key_unsaved: bool,
+    /// The key being typed in Settings; never written to the settings file.
+    pub translation_key_draft: String,
     pub show_devices: bool,
     pub toasts: Vec<Toast>,
     pub actions: Vec<Action>,
@@ -822,6 +844,8 @@ impl App {
             offline_playlist: None,
             downloads: std::collections::HashMap::new(),
             downloaded_tracks: std::collections::HashMap::new(),
+            download_snapshots: std::collections::HashMap::new(),
+            download_refreshes: std::collections::HashSet::new(),
             offline_playing: false,
             local_device_id: None,
             local_transfer_sequence: None,
@@ -859,6 +883,7 @@ impl App {
             queue_cleared: None,
             queue_shuffle_pending: None,
             queue_reorder_pending: None,
+            queue_removed: None,
             window_title: String::new(),
             library: Library {
                 filter: session.library_filter.clone(),
@@ -924,7 +949,9 @@ impl App {
             cover_uploads: HashMap::new(),
             uploaded_covers: Default::default(),
             show_queue_panel: session.queue_open.unwrap_or(false),
-            show_lyrics_panel: session.lyrics_open && !session.queue_open.unwrap_or(false),
+            show_lyrics_panel: session.lyrics_open,
+            show_now_playing_panel: session.now_playing_open.unwrap_or(false)
+                && !session.lyrics_open,
             lyrics_fullscreen: None,
             lyrics_fullscreen_seen: false,
             lyrics_fullscreen_restoring: None,
@@ -935,6 +962,11 @@ impl App {
             lyrics: Loadable::NotLoaded,
             lyrics_following: true,
             lyrics_line_shown: None,
+            lyrics_translation_for: None,
+            lyrics_translation: Loadable::NotLoaded,
+            translation_key_saved: None,
+            translation_key_unsaved: false,
+            translation_key_draft: String::new(),
             show_devices: false,
             toasts: Vec::new(),
             actions: Vec::new(),
@@ -2039,6 +2071,54 @@ impl App {
     fn handle_events(&mut self) {
         let events = self.backend.poll();
         self.handle_backend_events(events);
+        self.refresh_stale_downloads();
+    }
+
+    /// Brings a downloaded playlist up to date once Spotify reports a newer
+    /// revision of it, so songs added after downloading are saved too. The
+    /// download keeps the songs already on disk and fetches only what is new.
+    fn refresh_stale_downloads(&mut self) {
+        if self.offline
+            || self.offline_playing
+            || !self.local_ready
+            || !self.is_connected()
+            || self
+                .downloads
+                .values()
+                .any(|status| matches!(status, crate::offline::Status::Downloading { .. }))
+        {
+            return;
+        }
+        let Some(playlists) = self.library.playlists.get() else {
+            return;
+        };
+        let Some(playlist) = playlists
+            .iter()
+            .find(|playlist| {
+                playlist.snapshot_id.is_some()
+                    && matches!(
+                        self.downloads.get(&playlist.id),
+                        Some(crate::offline::Status::Ready { .. })
+                    )
+                    && self
+                        .download_snapshots
+                        .get(&playlist.id)
+                        .is_some_and(|saved| saved != &playlist.snapshot_id)
+                    && !self
+                        .download_refreshes
+                        .contains(&(playlist.id.clone(), playlist.snapshot_id.clone()))
+            })
+            .cloned()
+        else {
+            return;
+        };
+        self.download_refreshes
+            .insert((playlist.id.clone(), playlist.snapshot_id.clone()));
+        self.downloads.insert(
+            playlist.id.clone(),
+            crate::offline::Status::Downloading { done: 0, total: 0 },
+        );
+        self.backend.send(Command::DownloadPlaylist(playlist));
     }
 
     fn handle_backend_events(&mut self, events: Vec<Event>) {
@@ -2066,8 +2146,14 @@ impl App {
                 continue;
             }
             match event {
-                Event::OfflineTracks { account, id, uris } => {
+                Event::OfflineTracks {
+                    account,
+                    id,
+                    uris,
+                    snapshot,
+                } => {
                     if self.user_id() == Some(account.as_str()) {
+                        self.download_snapshots.insert(id.clone(), snapshot);
                         self.downloaded_tracks
                             .insert(id, uris.into_iter().collect());
                     }
@@ -2103,6 +2189,7 @@ impl App {
                         } else {
                             self.downloads.remove(&id);
                             self.downloaded_tracks.remove(&id);
+                            self.download_snapshots.remove(&id);
                         }
                     }
                 }
@@ -2274,11 +2361,40 @@ impl App {
                     Err(error) => log::warn!("rootlist unavailable: {error}"),
                 },
                 Event::Lyrics { uri, result } => {
-                    if self.lyrics_uri.as_deref() == Some(uri.as_str()) {
+                    // Words already on screen stay: a request that was asked
+                    // twice may answer twice, the slow one last.
+                    if self.lyrics_uri.as_deref() == Some(uri.as_str())
+                        && !matches!(self.lyrics, Loadable::Loaded(Some(_)))
+                    {
                         self.lyrics = match result {
                             Ok(found) => Loadable::Loaded(found),
                             Err(error) => Loadable::Failed(error),
                         };
+                        self.request_lyrics_translation();
+                    }
+                }
+                Event::LyricsTranslation {
+                    uri,
+                    target,
+                    result,
+                } => {
+                    if self.lyrics_translation_for.as_ref() == Some(&(uri, target)) {
+                        self.lyrics_translation = match result {
+                            Ok(found) => Loadable::Loaded(found),
+                            Err(error) => Loadable::Failed(error),
+                        };
+                    }
+                }
+                Event::TranslationKey { saved, error } => {
+                    let was = self.translation_key_saved;
+                    self.translation_key_saved = Some(saved);
+                    self.translation_key_unsaved = saved && error.is_some();
+                    if let Some(error) = error {
+                        log::warn!("DeepL key storage: {error}");
+                    }
+                    if was != Some(saved) {
+                        self.lyrics_translation_for = None;
+                        self.request_lyrics_translation();
                     }
                 }
                 Event::PlaylistCache {
@@ -2437,6 +2553,8 @@ impl App {
                 self.offline_playlist = None;
                 self.downloads.clear();
                 self.downloaded_tracks.clear();
+                self.download_snapshots.clear();
+                self.download_refreshes.clear();
                 self.offline_playing = false;
                 self.premium_notice_shown = false;
                 self.local = LocalState::default();
@@ -2464,6 +2582,14 @@ impl App {
             LocalPlayback::Ready { device_id } => {
                 self.local_device_id = Some(device_id.clone());
                 self.local_ready = true;
+                // A track restored at launch asks for its lyrics before the
+                // Spotify session exists, so LRCLIB, the fallback, answers
+                // it: slowly, with nothing, or not at all. Ask again now
+                // that Spotify's own words are within reach.
+                if self.show_lyrics_panel && !matches!(self.lyrics, Loadable::Loaded(Some(_))) {
+                    self.lyrics_uri = None;
+                    self.request_lyrics();
+                }
                 if let Some(request) = self.queued_play.take() {
                     self.play_request(request, false);
                 } else if let Some(uri) = &self.resume_track {
@@ -2531,6 +2657,7 @@ impl App {
         self.queue = Loadable::NotLoaded;
         self.queue_shuffle_pending = None;
         self.queue_reorder_pending = None;
+        self.queue_removed = None;
         self.devices.clear();
         self.control_devices_stale = true;
         self.devices_fetched_at = None;
@@ -3114,6 +3241,7 @@ impl App {
         }
         if matches!(self.page(), Page::Queue)
             || self.show_queue_panel
+            || self.show_now_playing_panel
             || (self.settings.winamp_window && self.settings.playlist_open)
         {
             self.refresh_queue(true);
@@ -3157,6 +3285,60 @@ impl App {
         })));
     }
 
+    /// Asks for the shown lyrics in the interface language when translation
+    /// is on, a DeepL key is saved, and they were not asked for already.
+    pub fn request_lyrics_translation(&mut self) {
+        if !self.settings.translate_lyrics || self.translation_key_saved != Some(true) {
+            return;
+        }
+        let (Some(uri), Loadable::Loaded(Some(lyrics))) = (&self.lyrics_uri, &self.lyrics) else {
+            return;
+        };
+        if lyrics.instrumental {
+            return;
+        }
+        let wanted = (uri.clone(), self.locale);
+        if self.lyrics_translation_for.as_ref() == Some(&wanted) {
+            return;
+        }
+        let request = crate::translate::Request {
+            uri: uri.clone(),
+            lines: lyrics.lines.iter().map(|line| line.text.clone()).collect(),
+            source: lyrics.language.clone(),
+            target: self.locale,
+        };
+        self.lyrics_translation_for = Some(wanted);
+        self.lyrics_translation = Loadable::Loading;
+        self.backend
+            .send(Command::TranslateLyrics(Box::new(request)));
+    }
+
+    /// Shows `lines` as the shown lyrics' translation, as if DeepL answered.
+    #[cfg(any(test, feature = "demo"))]
+    pub(crate) fn show_lyrics_translation(&mut self, lines: Vec<String>) {
+        self.settings.translate_lyrics = true;
+        self.translation_key_saved = Some(true);
+        self.lyrics_translation_for = self.lyrics_uri.clone().map(|uri| (uri, self.locale));
+        self.lyrics_translation = Loadable::Loaded(Some(lines));
+    }
+
+    /// The translation of each shown lyrics line, when there is one to show.
+    pub fn lyrics_translation_lines(&self) -> Option<&[String]> {
+        if !self.settings.translate_lyrics {
+            return None;
+        }
+        let (Some(uri), Loadable::Loaded(Some(lyrics))) = (&self.lyrics_uri, &self.lyrics) else {
+            return None;
+        };
+        if self.lyrics_translation_for.as_ref() != Some(&(uri.clone(), self.locale)) {
+            return None;
+        }
+        match &self.lyrics_translation {
+            Loadable::Loaded(Some(lines)) if lines.len() == lyrics.lines.len() => Some(lines),
+            _ => None,
+        }
+    }
+
     /// Pushes the Winamp window's always-on-top level to the live window.
     fn push_winamp_level(&self, ctx: &egui::Context) {
         if self.window_level_supported
@@ -3169,6 +3351,8 @@ impl App {
 
     fn tick(&mut self, ctx: &egui::Context) {
         self.poll_custom_themes(ctx);
+        // A new song's words, or a new interface language, ask again.
+        self.request_lyrics_translation();
         let now = Instant::now();
         if self.winamp_level_reassert > 0 {
             self.winamp_level_reassert -= 1;
@@ -3235,7 +3419,10 @@ impl App {
                 self.refresh_devices();
             }
             let playlist_open = self.settings.winamp_window && self.settings.playlist_open;
-            if (self.show_queue_panel || matches!(self.page(), Page::Queue) || playlist_open)
+            if (self.show_queue_panel
+                || self.show_now_playing_panel
+                || matches!(self.page(), Page::Queue)
+                || playlist_open)
                 && !self.queue.is_loading()
                 && self
                     .queue_fetched_at
@@ -4079,6 +4266,47 @@ impl App {
         }
     }
 
+    /// Opens the Song info dialog. The downloaded file's size is read by a
+    /// worker thread, and the album page is requested so its label and
+    /// copyright lines can fill in when they arrive.
+    pub fn open_song_info(&mut self, track: Track) {
+        let offline_size = if self.is_downloaded(&track.uri)
+            && let Some(account) = self.user_id().map(str::to_owned)
+        {
+            let playlists: Vec<String> = self
+                .downloaded_tracks
+                .iter()
+                .filter(|(_, uris)| uris.contains(&track.uri))
+                .map(|(id, _)| id.clone())
+                .collect();
+            let slot = std::sync::Arc::new(std::sync::OnceLock::new());
+            let worker = std::sync::Arc::clone(&slot);
+            let dirs = self.dirs.clone();
+            let uri = track.uri.clone();
+            std::thread::spawn(move || {
+                let _ = worker.set(crate::offline::downloaded_size(
+                    &dirs, &account, &playlists, &uri,
+                ));
+            });
+            Some(slot)
+        } else {
+            None
+        };
+        if let Some(album) = &track.album
+            && !album.id.is_empty()
+            && !self
+                .album_pages
+                .get(&album.id)
+                .is_some_and(|page| matches!(page.album, Loadable::Loaded(_)))
+        {
+            self.ensure_loaded(Page::Album(album.id.clone()));
+        }
+        self.dialog = Some(Dialog::SongInfo {
+            track: Box::new(track),
+            offline_size,
+        });
+    }
+
     pub fn ensure_loaded(&mut self, page: Page) {
         if let Page::Playlist(id) = &page {
             let filter = self.playlist_filters.get(id).cloned().unwrap_or_default();
@@ -4096,7 +4324,7 @@ impl App {
         match page {
             Page::Home => self.load_home(false),
             Page::TopSongs => self.load_top_songs(false),
-            Page::Search => {}
+            Page::Search | Page::Stats => {}
             Page::LikedSongs => self.ensure_liked_songs(),
             Page::Albums => {
                 if !self.library.albums.loaded_once {
@@ -4819,6 +5047,59 @@ impl App {
         self.queue_locally_reorderable() && self.queued_rows_len() > 0
     }
 
+    /// Whether the shown queue row at `index` is one of the user's own
+    /// queued songs that can be removed on its own. Like reordering, this
+    /// rewrites the live queue, which only the local engine allows. Next up
+    /// rows play from the context and are never removed.
+    pub fn can_remove_from_queue(&self, index: usize) -> bool {
+        self.queue_locally_reorderable() && index < self.queued_rows_len()
+    }
+
+    /// Removes one manually queued occurrence, the row shown at `index`.
+    /// Other copies of the same song stay, as do the context's rows.
+    fn remove_from_queue(&mut self, index: usize, uri: &str) {
+        if !self.can_remove_from_queue(index) {
+            return;
+        }
+        let queued_len = self.queued_rows_len();
+        let Loadable::Loaded(queue) = &mut self.queue else {
+            return;
+        };
+        // Playback may have advanced since the row was drawn; act only on
+        // the row that still shows the clicked song.
+        if queue.queue.get(index).map(PlayableItem::uri) != Some(uri) {
+            return;
+        }
+        // The shown queued rows may be in another order than
+        // `manual_queue`, so find the same occurrence of the song there:
+        // the n-th copy on screen is the n-th copy queued.
+        let copy = queue.queue[..index]
+            .iter()
+            .filter(|item| item.uri() == uri)
+            .count();
+        queue.queue.remove(index);
+        if let Some(manual_index) = self
+            .manual_queue
+            .iter()
+            .enumerate()
+            .filter(|(_, queued)| queued.as_str() == uri)
+            .nth(copy)
+            .map(|(at, _)| at)
+        {
+            self.remove_manual_queue_row(manual_index);
+        }
+        self.show_manual_queue_order(queued_len.saturating_sub(1));
+        match &mut self.queue_removed {
+            Some((removed, at)) if at.elapsed() < PLAYBACK_HOLD => {
+                removed.push(uri.to_string());
+                *at = Instant::now();
+            }
+            removed => *removed = Some((vec![uri.to_string()], Instant::now())),
+        }
+        self.session_dirty = true;
+        self.resync_local_queue();
+    }
+
     /// Clears manually queued tracks while keeping the context's upcoming rows.
     fn clear_queue(&mut self) {
         if !matches!(self.target(), Target::Local) {
@@ -5032,6 +5313,24 @@ impl App {
                 .take(self.manual_queue.len())
                 .map(|item| item.uri())
                 .eq(self.manual_queue.iter().map(String::as_str))
+        {
+            return true;
+        }
+        // A removed row must not come back. The reorder check above only
+        // compares the remaining queued rows, so a stale answer still
+        // holding a removed song right after them (the last queued row was
+        // removed, or one copy of a song queued twice) would slip through.
+        // The playing context may legitimately hold the same song there, so
+        // compare with the row shown in that place.
+        if let Some((removed, at)) = &self.queue_removed
+            && at.elapsed() < PLAYBACK_HOLD
+            && let Some(next) = fetched.queue.get(self.manual_queue.len())
+            && removed.iter().any(|uri| uri == next.uri())
+            && self
+                .queue
+                .get()
+                .and_then(|queue| queue.queue.get(self.manual_queue.len()))
+                .is_none_or(|shown| shown.uri() != next.uri())
         {
             return true;
         }
@@ -5314,6 +5613,8 @@ impl App {
                     if self.user_id().is_some_and(|account| account != user.id) {
                         self.downloads.clear();
                         self.downloaded_tracks.clear();
+                        self.download_snapshots.clear();
+                        self.download_refreshes.clear();
                         self.offline_playing = false;
                     }
                     self.backend.send(Command::ReadDownloads {
@@ -5562,6 +5863,7 @@ impl App {
                     self.queue_cleared = None;
                     self.queue_shuffle_pending = None;
                     self.queue_reorder_pending = None;
+                    self.queue_removed = None;
                 }
                 self.queue = Loadable::from_result(result);
                 self.reconcile_pending_queue();
@@ -9143,8 +9445,10 @@ impl App {
                 | Action::AddToQueue { .. }
                 | Action::QueueMany { .. }
                 | Action::ClearQueue
+                | Action::RemoveFromQueue { .. }
                 | Action::RefreshQueue
                 | Action::ToggleQueuePanel
+                | Action::ToggleNowPlayingPanel
                 | Action::SetQueueTab(_)
                     if self.offline_playing =>
                 {
@@ -9326,18 +9630,45 @@ impl App {
             }
             Action::TogglePlay => self.toggle_play(),
             Action::Next if self.resume_only() => {
-                self.step_resume(true);
+                // Skipping means wanting the next song: play it, paused or not.
+                if self.step_resume(true) {
+                    // A playlist restores its own shuffle choice when it
+                    // plays; keep the one the restored session had.
+                    if let Some(context) = self.resume_context.clone()
+                        && Self::has_own_shuffle(&context)
+                    {
+                        self.context_shuffle.insert(context, self.shuffle_wanted);
+                    }
+                    self.resume_last();
+                }
             }
             Action::Next => {
+                // A paused player skips to the next song and stays paused;
+                // asking for the next song means wanting to hear it.
+                let paused = self.now_playing().is_some_and(|now| !now.playing);
                 // Move the queue head to the playing row immediately. Do not
                 // pop when there is no active playback target.
                 let target = self.target();
-                if !matches!(target, Target::Remote(None)) || self.remote_fresh().is_some() {
+                let acts = !matches!(target, Target::Remote(None)) || self.remote_fresh().is_some();
+                if acts {
                     self.pop_queue_head();
                 }
                 match target {
-                    Target::Local => self.backend.player(PlayerCommand::Next),
-                    Target::Remote(device_id) => self.remote(RemoteAction::Next, device_id),
+                    Target::Local => {
+                        self.backend.player(PlayerCommand::Next);
+                        if paused {
+                            self.backend.player(PlayerCommand::SetPlaying(true));
+                        }
+                    }
+                    Target::Remote(device_id) => {
+                        self.remote(RemoteAction::Next, device_id.clone());
+                        if paused && acts {
+                            self.remote(RemoteAction::Play, device_id);
+                        }
+                    }
+                }
+                if paused && acts {
+                    self.optimistic_playing = Some((true, Instant::now()));
                 }
             }
             // Previous restarts after three seconds and otherwise steps back,
@@ -9452,6 +9783,7 @@ impl App {
                 self.session_dirty = true;
                 self.resync_local_queue();
             }
+            Action::RemoveFromQueue { index, uri } => self.remove_from_queue(index, &uri),
             Action::InsertInQueue { items, position } => {
                 if !self.queue_locally_reorderable() {
                     let songs = items
@@ -9687,6 +10019,7 @@ impl App {
                 }
                 self.dialog = Some(dialog);
             }
+            Action::ShowSongInfo(track) => self.open_song_info(*track),
             Action::CloseDialog => {
                 if matches!(self.dialog, Some(Dialog::PersonalAppIntro)) {
                     self.settings.personal_app_intro_seen = true;
@@ -9896,6 +10229,15 @@ impl App {
                 self.session_dirty = true;
                 self.show_queue_panel = !self.show_queue_panel;
                 if self.show_queue_panel {
+                    self.refresh_queue(true);
+                }
+            }
+            Action::ToggleNowPlayingPanel => {
+                self.session_dirty = true;
+                self.leave_lyrics_fullscreen(ctx);
+                self.show_now_playing_panel = !self.show_now_playing_panel;
+                if self.show_now_playing_panel {
+                    // One right column: the lyrics give way.
                     self.show_lyrics_panel = false;
                     self.refresh_queue(true);
                 }
@@ -9905,7 +10247,7 @@ impl App {
                 self.leave_lyrics_fullscreen(ctx);
                 self.show_lyrics_panel = !self.show_lyrics_panel;
                 if self.show_lyrics_panel {
-                    self.show_queue_panel = false;
+                    self.show_now_playing_panel = false;
                     self.lyrics_following = true;
                     self.request_lyrics();
                 }
@@ -9930,7 +10272,7 @@ impl App {
                     }
                     self.lyrics_fullscreen_seen = false;
                     self.show_lyrics_panel = true;
-                    self.show_queue_panel = false;
+                    self.show_now_playing_panel = false;
                     self.lyrics_following = true;
                     self.lyrics_line_shown = None;
                     self.request_lyrics();
@@ -9952,6 +10294,34 @@ impl App {
             }
             Action::PauseLyricsFollow => self.lyrics_following = false,
             Action::RetryLyrics => self.request_lyrics(),
+            Action::ToggleLyricsTranslation => {
+                self.settings.translate_lyrics = !self.settings.translate_lyrics;
+                // Turning it back on asks again, so a failure can be retried.
+                self.lyrics_translation_for = None;
+                self.lyrics_translation = Loadable::NotLoaded;
+                self.mark_settings_dirty();
+                self.request_lyrics_translation();
+            }
+            Action::SaveTranslationKey => {
+                let key = std::mem::take(&mut self.translation_key_draft);
+                if !key.trim().is_empty() {
+                    // Shown at once; the backend keeps it for this session
+                    // even when the credential store refuses it.
+                    self.translation_key_saved = Some(true);
+                    self.translation_key_unsaved = false;
+                    self.lyrics_translation_for = None;
+                    self.backend.send(Command::SetTranslationKey(key));
+                    self.request_lyrics_translation();
+                }
+            }
+            Action::ForgetTranslationKey => {
+                self.translation_key_draft.clear();
+                self.translation_key_saved = Some(false);
+                self.translation_key_unsaved = false;
+                self.lyrics_translation_for = None;
+                self.lyrics_translation = Loadable::NotLoaded;
+                self.backend.send(Command::SetTranslationKey(String::new()));
+            }
             Action::ToggleDevicesPopup => {
                 self.show_devices = !self.show_devices;
                 if self.show_devices {
@@ -10244,6 +10614,19 @@ impl App {
                         // native window, keeping the page and playback.
                         self.switch_intent = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+            Action::SetOpenSpotifyLinks(open) => {
+                if self.settings.open_spotify_links != open {
+                    self.settings.open_spotify_links = open;
+                    self.mark_settings_dirty();
+                    // Tests never touch the real registry.
+                    #[cfg(not(test))]
+                    if open {
+                        crate::link_handler::claim_in_background();
+                    } else {
+                        crate::link_handler::release_in_background();
                     }
                 }
             }
@@ -10661,6 +11044,13 @@ impl App {
         self.sync_window_title(ctx);
         #[cfg(target_os = "macos")]
         self.sync_notch_widget(ctx);
+        if self.window_hidden || ctx.input(|input| input.viewport().minimized.unwrap_or(false)) {
+            crate::images::begin_frame(ctx, self.backend.art());
+            self.backend.art().finish_frame(ctx);
+            self.softened_covers.finish_frame(ctx);
+            self.lyrics_backdrop.begin_frame();
+            self.lyrics_backdrop.finish_frame();
+        }
         self.schedule_next_pass(ctx);
     }
 
@@ -10802,6 +11192,8 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
+        crate::images::begin_frame(ctx, self.backend.art());
+        self.lyrics_backdrop.begin_frame();
         self.refresh_frame_now();
         self.apply_theme(ctx);
         let autoscroll_on = crate::autoscroll::enabled(self.settings.middle_click_autoscroll);
@@ -10881,6 +11273,9 @@ impl App {
             self.hide_intent = true;
         }
         self.theme_transition.paint(ctx);
+        self.backend.art().finish_frame(ctx);
+        self.softened_covers.finish_frame(ctx);
+        self.lyrics_backdrop.finish_frame();
         self.frame_now = None;
     }
 
@@ -11035,6 +11430,7 @@ impl App {
                 window_size: self.last_window_size.or(self.session_window_size),
                 window_pos: self.last_window_pos.or(self.session_window_pos),
                 queue_open: Some(self.show_queue_panel),
+                now_playing_open: Some(self.show_now_playing_panel),
                 queue_tab: Some(self.queue_tab.encode().to_string()),
                 winamp_pos: self.winamp.last_pos.or(self.winamp.restore_pos),
                 milkdrop_pos: self.milkdrop_pos,
@@ -11952,6 +12348,155 @@ mod tests {
     }
 
     #[test]
+    fn lyrics_asked_before_the_session_are_asked_again_once_it_is_ready() {
+        let ctx = egui::Context::default();
+        let mut app = test_app("lyrics-after-session");
+        app.attach(&ctx);
+        crate::demo::populate(&mut app);
+        app.show_lyrics_panel = true;
+        app.offline = false;
+        let uri = app.now_playing().unwrap().uri;
+        // What the fallback left at launch: nothing found.
+        app.lyrics_uri = Some(uri.clone());
+        app.lyrics = Loadable::Loaded(None);
+        app.handle_playback(LocalPlayback::Ready {
+            device_id: "device".into(),
+        });
+        assert!(matches!(app.lyrics, Loadable::Loading));
+        // Spotify's words arrive, then the slow fallback answers late.
+        let words = crate::lyrics::Lyrics {
+            lines: vec![crate::lyrics::Line {
+                at_ms: Some(0),
+                text: "First words".into(),
+            }],
+            synced: true,
+            instrumental: false,
+            language: None,
+        };
+        app.handle_backend_events(vec![
+            Event::Lyrics {
+                uri: uri.clone(),
+                result: Ok(Some(words)),
+            },
+            Event::Lyrics {
+                uri,
+                result: Err("cannot reach LRCLIB".into()),
+            },
+        ]);
+        assert!(matches!(app.lyrics, Loadable::Loaded(Some(_))));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn lyrics_are_translated_only_when_asked_and_only_for_the_shown_song() {
+        let ctx = egui::Context::default();
+        let mut app = test_app("lyrics-translation");
+        app.attach(&ctx);
+        crate::demo::populate(&mut app);
+        app.offline = false;
+        let uri = app.now_playing().unwrap().uri;
+        app.lyrics_uri = Some(uri.clone());
+        app.lyrics = Loadable::Loaded(Some(crate::lyrics::Lyrics {
+            lines: vec![crate::lyrics::Line {
+                at_ms: Some(0),
+                text: "First words".into(),
+            }],
+            synced: true,
+            instrumental: false,
+            language: None,
+        }));
+        app.translation_key_saved = Some(true);
+        // Off by default: nothing is sent anywhere.
+        app.request_lyrics_translation();
+        assert!(matches!(app.lyrics_translation, Loadable::NotLoaded));
+        app.apply(Action::ToggleLyricsTranslation, &ctx);
+        assert!(app.settings.translate_lyrics);
+        assert!(matches!(app.lyrics_translation, Loadable::Loading));
+        // An answer for another song or language is stale.
+        app.handle_backend_events(vec![
+            Event::LyricsTranslation {
+                uri: "spotify:track:other".into(),
+                target: app.locale,
+                result: Ok(Some(vec!["Outras".into()])),
+            },
+            Event::LyricsTranslation {
+                uri: uri.clone(),
+                target: crate::i18n::Locale::German,
+                result: Ok(Some(vec!["Erste Worte".into()])),
+            },
+        ]);
+        assert!(app.lyrics_translation_lines().is_none());
+        app.handle_backend_events(vec![Event::LyricsTranslation {
+            uri,
+            target: app.locale,
+            result: Ok(Some(vec!["Primeiras palavras".into()])),
+        }]);
+        assert_eq!(
+            app.lyrics_translation_lines(),
+            Some(["Primeiras palavras".to_string()].as_slice())
+        );
+        // Turning it off hides the lines at once.
+        app.apply(Action::ToggleLyricsTranslation, &ctx);
+        assert!(app.lyrics_translation_lines().is_none());
+        // Without a key, turning it on asks nothing.
+        app.apply(Action::ForgetTranslationKey, &ctx);
+        app.apply(Action::ToggleLyricsTranslation, &ctx);
+        assert!(matches!(app.lyrics_translation, Loadable::NotLoaded));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn translated_lyrics_are_drawn_under_their_lines() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = test_app("lyrics-translation-drawn");
+        app.attach(&ctx);
+        crate::demo::populate(&mut app);
+        app.show_lyrics_panel = true;
+        app.lyrics_uri = app.now_playing().map(|now| now.uri);
+        let words = crate::lyrics::Lyrics {
+            lines: vec![crate::lyrics::Line {
+                at_ms: Some(0),
+                text: "First words".into(),
+            }],
+            synced: true,
+            instrumental: false,
+            language: None,
+        };
+        app.lyrics = Loadable::Loaded(Some(words));
+        app.show_lyrics_translation(vec!["Primeiras palavras".into()]);
+        let mut labels = Vec::new();
+        for frame in 0..2 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    time: Some(f64::from(frame) / 60.0),
+                    ..Default::default()
+                },
+                |ui| app.frame_ui(ui),
+            );
+            output.textures_delta.clear();
+            labels = output
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| node.value().or(node.label()).map(str::to_string))
+                .collect();
+        }
+        let original = labels.iter().position(|label| label == "First words");
+        let translated = labels
+            .iter()
+            .position(|label| label == "Primeiras palavras");
+        assert!(original.is_some() && translated.is_some(), "{labels:?}");
+        app.backend.shutdown();
+    }
+
+    #[test]
     fn autoscroll_updates_the_real_lyrics_and_skinned_playlist_without_changing_playback() {
         for (skinned, chosen) in [(false, false), (true, false), (false, true), (true, true)] {
             let on = crate::autoscroll::enabled(chosen);
@@ -11982,6 +12527,7 @@ mod tests {
                     .collect(),
                 synced: true,
                 instrumental: false,
+                language: None,
             }));
             if let Some(remote) = &mut app.remote {
                 remote.state.is_playing = false;
@@ -12559,6 +13105,34 @@ mod tests {
         assert!(!crate::window::custom_titlebar());
     }
 
+    /// Choosing to open Spotify links here is saved, so the next launch
+    /// registers the scheme again; choosing the same value changes nothing.
+    #[test]
+    fn choosing_to_open_spotify_links_is_saved() {
+        // #given
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        assert!(!app.settings.open_spotify_links, "off until chosen");
+
+        // #when
+        app.apply(Action::SetOpenSpotifyLinks(true), &ctx);
+
+        // #then
+        assert!(app.settings.open_spotify_links);
+        assert!(app.settings_dirty);
+
+        app.settings_dirty = false;
+        app.apply(Action::SetOpenSpotifyLinks(true), &ctx);
+        assert!(
+            !app.settings_dirty,
+            "an unchanged choice is not saved again"
+        );
+
+        app.apply(Action::SetOpenSpotifyLinks(false), &ctx);
+        assert!(!app.settings.open_spotify_links);
+        assert!(app.settings_dirty);
+    }
+
     #[test]
     fn saving_playlist_details_sends_only_what_changed() {
         let mut app = headless_app();
@@ -12945,6 +13519,82 @@ mod tests {
         assert_eq!(app.playlist_pages["mix"].items.items.len(), 1);
         assert!(app.playlist_pages["mix"].items.loading);
         assert!(!app.playlist_pages["mix"].needs_live_refresh);
+    }
+
+    #[test]
+    fn a_changed_downloaded_playlist_downloads_its_new_songs_once() {
+        let mut app = headless_app();
+        app.user = Some(User {
+            id: "alice".into(),
+            ..Default::default()
+        });
+        app.auth = AuthStatus::Connected {
+            username: "alice".into(),
+        };
+        app.local_ready = true;
+        app.library.playlists = Loadable::Loaded(vec![Playlist {
+            id: "mix".into(),
+            uri: "spotify:playlist:mix".into(),
+            snapshot_id: Some("downloaded".into()),
+            ..Default::default()
+        }]);
+        app.handle_backend_events(vec![
+            Event::OfflineTracks {
+                account: "alice".into(),
+                id: "mix".into(),
+                uris: vec!["spotify:track:a".into()],
+                snapshot: Some("downloaded".into()),
+            },
+            Event::Downloads {
+                account: "alice".into(),
+                entries: [(
+                    "mix".to_owned(),
+                    crate::offline::Status::Ready {
+                        tracks: 1,
+                        skipped: 0,
+                    },
+                )]
+                .into(),
+            },
+        ]);
+        app.refresh_stale_downloads();
+        assert!(
+            matches!(
+                app.downloads.get("mix"),
+                Some(crate::offline::Status::Ready { .. })
+            ),
+            "an unchanged playlist is left alone"
+        );
+
+        // A song is added: Spotify reports a newer revision.
+        app.library.playlists = Loadable::Loaded(vec![Playlist {
+            id: "mix".into(),
+            uri: "spotify:playlist:mix".into(),
+            snapshot_id: Some("with-new-song".into()),
+            ..Default::default()
+        }]);
+        app.refresh_stale_downloads();
+        assert!(
+            matches!(
+                app.downloads.get("mix"),
+                Some(crate::offline::Status::Downloading { .. })
+            ),
+            "the new revision is downloaded on its own"
+        );
+
+        // A refresh that could not reach the new revision is not retried in a loop.
+        app.downloads.insert(
+            "mix".into(),
+            crate::offline::Status::Ready {
+                tracks: 1,
+                skipped: 0,
+            },
+        );
+        app.refresh_stale_downloads();
+        assert!(matches!(
+            app.downloads.get("mix"),
+            Some(crate::offline::Status::Ready { .. })
+        ));
     }
 
     #[test]
@@ -14242,13 +14892,13 @@ mod tests {
         app.apply(Action::Next, &ctx);
         assert_eq!(app.resume_track.as_deref(), Some("spotify:track:three"));
         assert_eq!(app.resume_position_ms, 0);
-        assert!(
-            app.queued_play.is_none() && app.local_list.is_none(),
-            "skipping must not start the restored song"
-        );
+        // Skipping means wanting the next song, so it starts playing.
+        let request = app.queued_play.take().expect("skipping starts the song");
+        assert_eq!(request.offset_uri.as_deref(), Some("spotify:track:three"));
+        assert_eq!(request.position_ms, 0);
+        app.clear_play_pending();
         // Use loaded row details for immediate display.
         let now = app.now_playing().expect("the new song is shown");
-        assert!(now.resuming && !now.playing);
         assert_eq!(now.uri, "spotify:track:three");
 
         // Previous steps back from the start of a song.
@@ -14429,7 +15079,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_next_keeps_paused_playback_paused() {
+    fn next_from_pause_starts_the_next_song() {
         let mut app = headless_app();
         app.local.track = Some(crate::player::LocalTrack {
             uri: "spotify:track:a".into(),
@@ -14448,8 +15098,8 @@ mod tests {
         let now = app.now_playing().unwrap();
         assert_eq!(now.uri, "spotify:track:b");
         assert!(
-            !now.playing,
-            "Next preserves pause while the engine catches up"
+            now.playing,
+            "skipping to the next song plays it, even from a pause"
         );
     }
 
@@ -15989,6 +16639,265 @@ mod tests {
         assert_eq!(queue_uris(&app).1, reordered);
     }
 
+    fn local_queue_app(manual: &[&str], context: &[&str]) -> App {
+        let mut app = headless_app();
+        app.auth = AuthStatus::Connected {
+            username: "alice".into(),
+        };
+        app.local_ready = true;
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: "spotify:track:playing".into(),
+            ..Default::default()
+        });
+        app.local.playback = Playback::Playing;
+        app.manual_queue = manual.iter().map(|uri| uri.to_string()).collect();
+        let rows: Vec<&str> = manual.iter().chain(context).copied().collect();
+        app.queue = loaded_queue("spotify:track:playing", &rows);
+        app
+    }
+
+    /// Removing a queued row takes only that occurrence: another copy of the
+    /// same song stays queued, Next up is untouched, and the local engine is
+    /// given the remaining queued songs in order.
+    #[test]
+    fn remove_from_queue_takes_only_the_clicked_occurrence() {
+        let mut app = local_queue_app(
+            &["spotify:track:a", "spotify:track:b", "spotify:track:a"],
+            &["spotify:track:ctx1"],
+        );
+        app.backend.take_player_commands();
+        let ctx = egui::Context::default();
+        assert!(app.can_remove_from_queue(2));
+        app.apply(
+            Action::RemoveFromQueue {
+                index: 2,
+                uri: "spotify:track:a".into(),
+            },
+            &ctx,
+        );
+        assert_eq!(
+            queue_uris(&app).1,
+            vec![
+                "spotify:track:a".to_string(),
+                "spotify:track:b".to_string(),
+                "spotify:track:ctx1".to_string(),
+            ],
+            "the row disappears at once, the first copy stays"
+        );
+        assert_eq!(
+            app.manual_queue,
+            vec!["spotify:track:a".to_string(), "spotify:track:b".to_string()]
+        );
+        assert_eq!(
+            app.backend.take_player_commands(),
+            vec![
+                PlayerCommand::ClearQueue,
+                PlayerCommand::AddToQueue("spotify:track:a".into()),
+                PlayerCommand::AddToQueue("spotify:track:b".into()),
+            ],
+            "the engine is rewritten with the remaining queued songs"
+        );
+        assert!(app.session_dirty);
+
+        // Removing the first copy keeps the later one.
+        app.apply(
+            Action::RemoveFromQueue {
+                index: 0,
+                uri: "spotify:track:a".into(),
+            },
+            &ctx,
+        );
+        assert_eq!(app.manual_queue, vec!["spotify:track:b".to_string()]);
+        assert_eq!(
+            queue_uris(&app).1,
+            vec![
+                "spotify:track:b".to_string(),
+                "spotify:track:ctx1".to_string()
+            ]
+        );
+    }
+
+    /// A row drawn before playback moved on no longer names the clicked
+    /// song; the removal is dropped instead of taking a different row.
+    #[test]
+    fn remove_from_queue_ignores_a_row_that_changed_since_drawing() {
+        let mut app = local_queue_app(
+            &["spotify:track:a", "spotify:track:b"],
+            &["spotify:track:ctx1"],
+        );
+        let ctx = egui::Context::default();
+        app.apply(
+            Action::RemoveFromQueue {
+                index: 0,
+                uri: "spotify:track:b".into(),
+            },
+            &ctx,
+        );
+        assert_eq!(app.manual_queue.len(), 2);
+        assert_eq!(queue_uris(&app).1.len(), 3);
+    }
+
+    /// Next up plays from the context and cannot be rewritten, and a remote
+    /// device's queue can only be appended to, so neither offers removal.
+    #[test]
+    fn remove_from_queue_is_limited_to_playing_next_on_this_computer() {
+        let mut app = local_queue_app(&["spotify:track:a"], &["spotify:track:ctx1"]);
+        assert!(app.can_remove_from_queue(0));
+        assert!(!app.can_remove_from_queue(1), "Next up rows stay");
+        let ctx = egui::Context::default();
+        app.apply(
+            Action::RemoveFromQueue {
+                index: 1,
+                uri: "spotify:track:ctx1".into(),
+            },
+            &ctx,
+        );
+        assert_eq!(queue_uris(&app).1.len(), 2);
+
+        app.local.playback = Playback::Stopped;
+        app.local.track = None;
+        app.selected_device = Some("phone".into());
+        assert!(
+            !app.can_remove_from_queue(0),
+            "a remote queue cannot be edited"
+        );
+        app.backend.take_player_commands();
+        app.apply(
+            Action::RemoveFromQueue {
+                index: 0,
+                uri: "spotify:track:a".into(),
+            },
+            &ctx,
+        );
+        assert_eq!(app.manual_queue, vec!["spotify:track:a".to_string()]);
+        assert!(app.backend.take_player_commands().is_empty());
+    }
+
+    /// Removing the last queued row leaves nothing for the reorder check to
+    /// compare, so a lagging answer still listing it must be rejected by
+    /// the removal check, or the row would flicker back.
+    #[test]
+    fn stale_queue_response_does_not_bring_a_removed_row_back() {
+        let mut app = local_queue_app(
+            &["spotify:track:a", "spotify:track:b"],
+            &["spotify:track:ctx1"],
+        );
+        let ctx = egui::Context::default();
+        app.apply(
+            Action::RemoveFromQueue {
+                index: 1,
+                uri: "spotify:track:b".into(),
+            },
+            &ctx,
+        );
+        let removed = vec![
+            "spotify:track:a".to_string(),
+            "spotify:track:ctx1".to_string(),
+        ];
+        assert_eq!(queue_uris(&app).1, removed);
+
+        app.queue_recheck_at = None;
+        app.refresh_queue(true);
+        let seq = app.queue_seq;
+        app.handle_api(ApiResponse::Queue {
+            seq,
+            result: Ok(Queue {
+                currently_playing: Some(queued_song("spotify:track:playing")),
+                queue: vec![
+                    queued_song("spotify:track:a"),
+                    queued_song("spotify:track:b"),
+                    queued_song("spotify:track:ctx1"),
+                ],
+            }),
+        });
+        assert_eq!(queue_uris(&app).1, removed, "the removed row stays gone");
+        assert_eq!(app.queue_stale_retries, 1);
+
+        app.handle_api(ApiResponse::Queue {
+            seq,
+            result: Ok(Queue {
+                currently_playing: Some(queued_song("spotify:track:playing")),
+                queue: vec![
+                    queued_song("spotify:track:a"),
+                    queued_song("spotify:track:ctx1"),
+                ],
+            }),
+        });
+        assert_eq!(queue_uris(&app).1, removed);
+        assert!(app.queue_removed.is_none());
+    }
+
+    /// When the context's next song is the same song as the removed one,
+    /// the answer is current and is accepted.
+    #[test]
+    fn removing_a_queued_copy_keeps_the_same_song_in_next_up() {
+        let mut app = local_queue_app(&["spotify:track:a"], &["spotify:track:a"]);
+        let ctx = egui::Context::default();
+        app.apply(
+            Action::RemoveFromQueue {
+                index: 0,
+                uri: "spotify:track:a".into(),
+            },
+            &ctx,
+        );
+        assert!(app.manual_queue.is_empty());
+        assert_eq!(queue_uris(&app).1, vec!["spotify:track:a".to_string()]);
+        app.queue_recheck_at = None;
+        app.refresh_queue(true);
+        let seq = app.queue_seq;
+        app.handle_api(ApiResponse::Queue {
+            seq,
+            result: Ok(Queue {
+                currently_playing: Some(queued_song("spotify:track:playing")),
+                queue: vec![queued_song("spotify:track:a")],
+            }),
+        });
+        assert_eq!(app.queue_stale_retries, 0);
+        assert!(app.queue_removed.is_none());
+    }
+
+    /// Downloaded playback runs on this computer, so its queue rows can be
+    /// removed while the account is still reconnecting.
+    #[test]
+    fn remove_from_queue_works_during_offline_playback() {
+        let mut app = local_queue_app(
+            &["spotify:track:a", "spotify:track:b"],
+            &["spotify:track:ctx1"],
+        );
+        app.offline_library = Some(crate::offline_library::Cache::new(
+            User {
+                id: "alice".into(),
+                ..Default::default()
+            },
+            vec![],
+        ));
+        app.user = Some(User {
+            id: "alice".into(),
+            ..Default::default()
+        });
+        app.auth = AuthStatus::Connecting;
+        app.offline_playing = true;
+        app.local.connected = true;
+        assert!(app.browsing_saved_library());
+        app.backend.take_player_commands();
+        let ctx = egui::Context::default();
+        app.apply(
+            Action::RemoveFromQueue {
+                index: 0,
+                uri: "spotify:track:a".into(),
+            },
+            &ctx,
+        );
+        assert_eq!(app.manual_queue, vec!["spotify:track:b".to_string()]);
+        assert_eq!(
+            app.backend.take_player_commands(),
+            vec![
+                PlayerCommand::ClearQueue,
+                PlayerCommand::AddToQueue("spotify:track:b".into()),
+            ]
+        );
+    }
+
     /// Moving a queued row must keep every pending addition pointing at its
     /// own song, not whichever row now sits in its old `manual_queue` slot.
     #[test]
@@ -17263,7 +18172,8 @@ mod tests {
         restored.persistence.flush();
         let session = SessionState::load(&dirs.session_file());
         assert_eq!(session.queue_open, Some(true));
-        assert!(!session.lyrics_open);
+        // The queue docks under the lyrics instead of replacing them.
+        assert!(session.lyrics_open);
         restored.backend.shutdown();
     }
 
@@ -17999,6 +18909,28 @@ mod tests {
             if choice != ThemeChoice::System {
                 assert_eq!(app.palette.dark, choice == ThemeChoice::Dark);
             }
+        }
+    }
+
+    #[test]
+    fn song_info_action_opens_the_dialog_with_the_track() {
+        let mut app = test_app("song-info-dialog");
+        let track = Track {
+            uri: "spotify:track:honey".into(),
+            name: "Honey".into(),
+            ..Default::default()
+        };
+        app.actions.push(Action::ShowSongInfo(Box::new(track)));
+        app.apply_actions(&egui::Context::default());
+        match &app.dialog {
+            Some(Dialog::SongInfo {
+                track,
+                offline_size,
+            }) => {
+                assert_eq!(track.uri, "spotify:track:honey");
+                assert!(offline_size.is_none());
+            }
+            other => panic!("expected the song info dialog, got {other:?}"),
         }
     }
 
@@ -19410,6 +20342,119 @@ mod tests {
         assert!(
             !app.settings.winamp_window,
             "returning to the main interface remains available"
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn the_queue_and_lyrics_panels_stay_open_together() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        app.apply(Action::ToggleLyricsPanel, &ctx);
+        app.apply(Action::ToggleQueuePanel, &ctx);
+        assert!(app.show_lyrics_panel && app.show_queue_panel);
+        app.apply(Action::ToggleLyricsPanel, &ctx);
+        assert!(!app.show_lyrics_panel && app.show_queue_panel);
+        app.apply(Action::ToggleLyricsPanel, &ctx);
+        app.apply(Action::ToggleQueuePanel, &ctx);
+        assert!(app.show_lyrics_panel && !app.show_queue_panel);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn the_now_playing_view_and_lyrics_share_one_column() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        app.apply(Action::ToggleLyricsPanel, &ctx);
+        app.apply(Action::ToggleNowPlayingPanel, &ctx);
+        assert!(app.show_now_playing_panel && !app.show_lyrics_panel);
+        app.apply(Action::ToggleLyricsPanel, &ctx);
+        assert!(app.show_lyrics_panel && !app.show_now_playing_panel);
+        // The queue docks under either and is left as it was.
+        app.apply(Action::ToggleQueuePanel, &ctx);
+        app.apply(Action::ToggleNowPlayingPanel, &ctx);
+        assert!(app.show_now_playing_panel && app.show_queue_panel && !app.show_lyrics_panel);
+        app.apply(Action::ToggleNowPlayingPanel, &ctx);
+        assert!(!app.show_now_playing_panel && app.show_queue_panel);
+        // Full screen lyrics take the column too.
+        app.apply(Action::ToggleNowPlayingPanel, &ctx);
+        app.apply(Action::SetLyricsFullscreen(true), &ctx);
+        assert!(app.show_lyrics_panel && !app.show_now_playing_panel);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn the_now_playing_view_is_remembered_and_old_sessions_still_load() {
+        let mut app = test_app("session-now-playing");
+        let ctx = egui::Context::default();
+        app.apply(Action::ToggleNowPlayingPanel, &ctx);
+        app.save_session();
+        app.persistence.flush();
+        let dirs = app.dirs.clone();
+        app.backend.shutdown();
+        let session = SessionState::load(&dirs.session_file());
+        assert_eq!(session.now_playing_open, Some(true));
+        assert!(!session.lyrics_open);
+        let options = || AppOptions {
+            media_controls: false,
+            restore_sign_in: false,
+            tray: false,
+        };
+        let mut restored = App::new(
+            &Waker::default(),
+            dirs.clone(),
+            Settings::default(),
+            options(),
+        );
+        assert!(restored.show_now_playing_panel && !restored.show_lyrics_panel);
+        restored.backend.shutdown();
+        // A session written before the view existed leaves it closed.
+        let old: SessionState = serde_json::from_str(r#"{"lyrics_open": true}"#).unwrap();
+        assert_eq!(old.now_playing_open, None);
+        // One column: a session claiming both keeps the lyrics.
+        let both: SessionState =
+            serde_json::from_str(r#"{"lyrics_open": true, "now_playing_open": true}"#).unwrap();
+        std::fs::write(dirs.session_file(), serde_json::to_string(&both).unwrap()).unwrap();
+        let mut restored = App::new(&Waker::default(), dirs, Settings::default(), options());
+        assert!(restored.show_lyrics_panel && !restored.show_now_playing_panel);
+        restored.backend.shutdown();
+    }
+
+    #[test]
+    fn the_now_playing_view_draws_alone_and_over_the_queue_dock() {
+        let ctx = egui::Context::default();
+        let mut app = test_app("now-playing-draw");
+        app.attach(&ctx);
+        crate::demo::populate(&mut app);
+        app.show_now_playing_panel = true;
+        let draw = |app: &mut App| {
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1400.0, 800.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| app.frame_ui(ui),
+                );
+                output.textures_delta.clear();
+            }
+        };
+        draw(&mut app);
+        // The lyrics' column carries the view, so there is one panel.
+        assert!(
+            egui::containers::panel::PanelState::load(&ctx, egui::Id::new("lyrics-panel"))
+                .is_some()
+        );
+        assert!(
+            egui::containers::panel::PanelState::load(&ctx, egui::Id::new("queue-panel")).is_none()
+        );
+        app.show_queue_panel = true;
+        draw(&mut app);
+        assert!(
+            egui::containers::panel::PanelState::load(&ctx, egui::Id::new("queue-panel")).is_none()
         );
         app.backend.shutdown();
     }

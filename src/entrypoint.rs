@@ -449,6 +449,11 @@ pub(crate) fn run() -> eframe::Result<()> {
         settings.device_name = name;
     }
     spotifast::window::set_custom_titlebar(settings.custom_titlebar);
+    // The official client takes `spotify:` links back whenever it starts;
+    // a launch of the running instance takes them again when asked to.
+    if cfg!(windows) && guarded && settings.open_spotify_links {
+        spotifast::link_handler::claim_in_background();
+    }
     // Colour emoji: the fonts are found off this thread. A demo capture
     // draws every picture in the frame that shows it.
     #[cfg(feature = "demo")]
