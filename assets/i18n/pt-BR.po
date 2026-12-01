@@ -3285,3 +3285,53 @@ msgstr "Ocultar tradução"
 #, rust-format
 msgid "Couldn't translate the lyrics: {error}"
 msgstr "Não foi possível traduzir a letra: {error}"
+
+#: src/ui/search.rs:94
+msgid "Connect to the internet to search songs, artists, and playlists."
+msgstr "Conecte-se à internet para buscar músicas, artistas e playlists."
+
+#: src/ui/widgets.rs:3200 src/app.rs:15902 src/app.rs:15916
+msgid "Network connection error. Check your connection."
+msgstr "Erro de conexão de rede. Verifique sua conexão."
+
+#: src/ui/topbar.rs:561
+msgid ""
+"Spotifast is offline. Reconnecting automatically when connection returns."
+msgstr ""
+"O Spotifast está offline. A reconexão será automática quando a conexão for "
+"restabelecida."
+
+#: src/ui/lyrics.rs:190 src/ui/lyrics.rs:207 src/ui/artist.rs:328
+#: src/ui/artist.rs:356 src/ui/collection.rs:785 src/ui/collection.rs:1903
+#: src/ui/collection.rs:2039 src/ui/collection.rs:2065
+#: src/ui/collection.rs:2129 src/ui/collection.rs:2246
+#: src/ui/collection.rs:2272 src/ui/collection.rs:2531 src/ui/home.rs:34
+#: src/ui/library.rs:262 src/ui/show.rs:69 src/ui/show.rs:115
+#: src/ui/show.rs:145
+msgid "Spotifast will reconnect automatically when your connection returns."
+msgstr ""
+"O Spotifast se reconectará automaticamente quando sua conexão for "
+"restabelecida."
+
+#: src/ui/settings.rs:721
+msgctxt "playback status"
+msgid "Waiting for network"
+msgstr "Aguardando rede"
+
+#: src/ui/settings.rs:724
+msgid "Waiting for network connectivity to resume playback."
+msgstr "Aguardando conexão de rede para retomar a reprodução."
+
+#: src/ui/lyrics.rs:187 src/ui/lyrics.rs:204 src/ui/artist.rs:325
+#: src/ui/artist.rs:353 src/ui/collection.rs:782 src/ui/collection.rs:1900
+#: src/ui/collection.rs:2036 src/ui/collection.rs:2062
+#: src/ui/collection.rs:2126 src/ui/collection.rs:2243
+#: src/ui/collection.rs:2269 src/ui/collection.rs:2528 src/ui/home.rs:25
+#: src/ui/library.rs:259 src/ui/search.rs:91 src/ui/show.rs:66
+#: src/ui/show.rs:112 src/ui/show.rs:142
+msgid "You're offline"
+msgstr "Você está offline"
+
+#: src/ui/collection.rs:995
+msgid "You're offline. Reconnect to load more songs."
+msgstr "Você está offline. Reconecte-se para carregar mais músicas."

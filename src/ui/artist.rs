@@ -273,21 +273,54 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
         Loadable::Loading | Loadable::NotLoaded => {
             if let Some(artist) = &preview {
                 artist_hero(app, ui, artist, None);
-                ui.add_enabled_ui(false, |ui| artist_actions(app, ui, artist));
             } else {
                 ui.add_space(40.0);
             }
-            widgets::loading_row(ui, &palette, app.locale);
+            if !app.network_reachable {
+                widgets::empty_state(
+                    ui,
+                    &palette,
+                    Icon::WifiOff,
+                    &gettext(app.locale, "You're offline"),
+                    &gettext(
+                        app.locale,
+                        "Spotifast will reconnect automatically when your connection returns.",
+                    ),
+                );
+            } else {
+                if let Some(artist) = &preview {
+                    ui.add_enabled_ui(false, |ui| artist_actions(app, ui, artist));
+                }
+                widgets::loading_row(ui, &palette, app.locale);
+            }
         }
         Loadable::Failed(error) => {
             let error = error.clone();
             if let Some(artist) = &preview {
                 artist_hero(app, ui, artist, None);
-                ui.add_enabled_ui(false, |ui| artist_actions(app, ui, artist));
             } else {
                 ui.add_space(40.0);
             }
-            widgets::error_row(ui, app, &error, Some(Page::Artist(id.to_string())));
+            if !app.network_reachable
+                || error.contains("network error")
+                || error.contains("Network connection error")
+            {
+                widgets::empty_state(
+                    ui,
+                    &palette,
+                    Icon::WifiOff,
+                    &gettext(app.locale, "You're offline"),
+                    &gettext(
+                        app.locale,
+                        "Spotifast will reconnect automatically when your connection returns.",
+                    ),
+                );
+            } else {
+                if let Some(artist) = &preview {
+                    ui.add_enabled_ui(false, |ui| artist_actions(app, ui, artist));
+                }
+                widgets::error_row(ui, app, &error, Some(Page::Artist(id.to_string())));
+            }
         }
     }
     app.artist_pages.insert(id.to_string(), page);

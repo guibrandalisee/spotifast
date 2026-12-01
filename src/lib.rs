@@ -41,6 +41,7 @@ pub mod paths;
 mod persistence;
 pub mod player;
 pub mod playlist_cover;
+pub mod reachability;
 pub mod resample;
 pub mod session_reads;
 pub mod settings;
