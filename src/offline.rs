@@ -1929,7 +1929,7 @@ mod tests {
         let uri = SpotifyUri::from_uri("spotify:track:2SaWT781xr3hHLdbVt5DB7").unwrap();
         let item = AudioItem {
             track_id: uri.clone(),
-            uri: uri.to_uri().unwrap(),
+            uri: uri.to_uri(),
             files: Default::default(),
             name: "test".into(),
             covers: vec![],

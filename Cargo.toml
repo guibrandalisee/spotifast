@@ -283,15 +283,19 @@ hyper-proxy2 = { git = "https://github.com/crmne/hyper-proxy2", rev = "efca48113
 # fallback, an in-memory credential cache for platform storage, full
 # playback-state recovery after a session disconnect, the desktop platform
 # signature for Windows on ARM, and a volume set while the device is inactive.
+# Taken at upstream Spotifast's revision, which also asks for audio keys one
+# at a time with a back-off after a refusal (#1844), drops loads once skipped
+# past (#1845), prefetches the key for the next track only (#1846), and keeps
+# a cached file whose audio key is refused (#1878).
 # Recovery is proposed upstream in librespot-org/librespot#1765 and the
 # volume in librespot-org/librespot#1770; the ARM signature answers
 # librespot-org/librespot#1737.
 # Every librespot crate comes from the
 # fork so one copy exists. Drop patches as upstream takes them.
-librespot-audio = { git = "https://github.com/crmne/librespot", rev = "23fc42cff37848e51f0d8eaefad1a93941b71e59" }
-librespot-connect = { git = "https://github.com/crmne/librespot", rev = "23fc42cff37848e51f0d8eaefad1a93941b71e59" }
-librespot-core = { git = "https://github.com/crmne/librespot", rev = "23fc42cff37848e51f0d8eaefad1a93941b71e59" }
-librespot-metadata = { git = "https://github.com/crmne/librespot", rev = "23fc42cff37848e51f0d8eaefad1a93941b71e59" }
-librespot-oauth = { git = "https://github.com/crmne/librespot", rev = "23fc42cff37848e51f0d8eaefad1a93941b71e59" }
-librespot-playback = { git = "https://github.com/crmne/librespot", rev = "23fc42cff37848e51f0d8eaefad1a93941b71e59" }
-librespot-protocol = { git = "https://github.com/crmne/librespot", rev = "23fc42cff37848e51f0d8eaefad1a93941b71e59" }
+librespot-audio = { git = "https://github.com/crmne/librespot", rev = "46053103d75932e3fa66250d794d4dd827e67c93" }
+librespot-connect = { git = "https://github.com/crmne/librespot", rev = "46053103d75932e3fa66250d794d4dd827e67c93" }
+librespot-core = { git = "https://github.com/crmne/librespot", rev = "46053103d75932e3fa66250d794d4dd827e67c93" }
+librespot-metadata = { git = "https://github.com/crmne/librespot", rev = "46053103d75932e3fa66250d794d4dd827e67c93" }
+librespot-oauth = { git = "https://github.com/crmne/librespot", rev = "46053103d75932e3fa66250d794d4dd827e67c93" }
+librespot-playback = { git = "https://github.com/crmne/librespot", rev = "46053103d75932e3fa66250d794d4dd827e67c93" }
+librespot-protocol = { git = "https://github.com/crmne/librespot", rev = "46053103d75932e3fa66250d794d4dd827e67c93" }

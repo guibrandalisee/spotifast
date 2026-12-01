@@ -36,7 +36,7 @@ fn radio_uris(context: &Value, seed: &str) -> Result<Vec<String>> {
     let uris: Vec<_> = seed
         .into_iter()
         .chain(songs)
-        .filter_map(|uri| uri.to_uri().ok())
+        .map(|uri| uri.to_uri())
         .filter(|uri| seen.insert(uri.clone()))
         .collect();
     if uris.is_empty() {
@@ -1714,7 +1714,7 @@ mod tests {
         (1..=count)
             .map(|index| {
                 let id = librespot_core::spotify_id::SpotifyId::from_raw(&[index; 16]).unwrap();
-                format!("spotify:track:{}", id.to_base62().unwrap())
+                format!("spotify:track:{}", id.to_base62())
             })
             .collect()
     }
