@@ -70,7 +70,7 @@ fn main() -> anyhow::Result<()> {
             if cluster["active_device_id"].as_str().is_some_and(|id|!id.is_empty()){anyhow::bail!("An existing device is active; leaving playback unchanged");}
             let dirs=spotifast::paths::AppDirs::discover();let settings=spotifast::settings::Settings { device_name:"Spotifast native integration test".into(),volume:0,autoplay:false,audio_cache:false,..Default::default() };
             let config=spotifast::app::engine_config(&dirs,&settings,spotifast::settings::ProxyConfig::Off,spotifast::vis::AudioTap::new(),std::sync::Arc::new(std::sync::Mutex::new(spotifast::eq::EqSettings::default())));
-            let engine=spotifast::player::Engine::connect(&config,None,credentials.clone(),config.open_cache()?,std::sync::Arc::new(|_|{})).await?;
+            let engine=spotifast::player::Engine::connect(&config,None,credentials.clone(),config.open_cache()?,std::sync::Arc::new(|_|{}),None).await?;
             let id=engine.device_id();client.set_device_id(id);
             let api=ApiClient::new(spotifast::http::Http::default(),std::sync::Arc::new(NetActivity::default()),20,50,ApiSource::Shared);api.set_native(Some(client.clone()));
             let outcome=async {
