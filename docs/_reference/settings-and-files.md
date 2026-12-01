@@ -89,6 +89,14 @@ KWallet to remember a new sign-in. Flatpak is allowed to talk to
 produces an error without blocking the interface. A new sign-in can still be
 used for this session, with no new plaintext fallback file.
 
+On Windows, this fork also keeps a copy of each stored secret (sign-in grants
+and the audio keys of downloaded playlists) in `credential-storage\` in the
+state folder, encrypted with the Windows Data Protection API so that only
+your Windows account can read it. Every save writes both, and sign-out or
+removing a download deletes both. The copy is read only when Credential
+Manager refuses the secret or no longer has it. Secrets saved by earlier
+versions gain their copy the next time they are read.
+
 On upgrade, each legacy grant is written to the protected store and read back
 before its old file is removed. Valid grants migrate without signing in again.
 If Spotify rejects a saved refresh grant, only that grant is forgotten so the
